@@ -1,0 +1,163 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700&family=Fira+Code:wght@400;500&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Outfit", sans-serif;
+  --font-mono: "Fira Code", monospace;
+
+  /* High Density Theme Colors */
+  --color-brand-blue: #0056b3;
+  --color-brand-blue-light: #339af0;
+  --color-gray-dark: #1a1a1a;
+  --color-gray-border: #dee2e6;
+  --color-gray-label: #6c757d;
+  --color-gray-bg: #f8f9fa;
+  --color-yellow-warn: #fff9db;
+  --color-yellow-warn-border: #fcc419;
+  --color-green-success: #00c853;
+  --color-emerald-600: #0056b3; /* override primary element with brand blue */
+}
+
+/* Custom visual styling matching 'High Density' aesthetic */
+body {
+  font-family: var(--font-sans);
+  background-color: #f8f9fa;
+  color: #1a1a1a;
+  margin: 0;
+}
+
+/* Custom scrollbars for compact high density scrolling view panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f1f3f5;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #dee2e6;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #ced4da;
+}
+
+/* Focus styles */
+*:focus-visible {
+  outline: 2px solid #0056b3;
+  outline-offset: 2px;
+}
+
+/* User Design Constraints: No shadows, no rounded corners, maximum expansion, no border wrappers */
+
+/* 1. Giao diện không bóng đổ (No Shadows) */
+* {
+  box-shadow: none !important;
+  text-shadow: none !important;
+  -webkit-box-shadow: none !important;
+}
+
+/* 2. Không bo góc (No Rounded Corners) */
+* {
+  border-radius: 0px !important;
+  --radius-lg: 0px !important;
+  --radius-xl: 0px !important;
+  --radius-md: 0px !important;
+  --radius-sm: 0px !important;
+  --radius: 0px !important;
+  --tw-shadow: none !important;
+}
+
+/* 3. Giãn ra tối đa (Stretch to Maximum) */
+.max-w-7xl, 
+.max-w-6xl, 
+.max-w-5xl, 
+.max-w-4xl, 
+.max-w-3xl, 
+.max-w-2xl, 
+.max-w-xl, 
+.max-w-lg, 
+.max-w-md, 
+.max-w-sm {
+  max-width: none !important;
+  width: 100% !important;
+}
+
+.mx-auto {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  width: 100% !important;
+  max-width: none !important;
+}
+
+main, 
+.container, 
+section {
+  width: 100% !important;
+  max-width: none !important;
+}
+
+/* 4. Không cần để viền bao cho các khung lớn (No Border Wrappers for Cards/Containers) */
+div.border,
+div.border-slate-100,
+div.border-slate-200,
+div.border-slate-300,
+div.border-slate-350,
+div.border-slate-200\/80,
+div.border-slate-200\/85,
+div.border-slate-250,
+div.border-slate-200\/50,
+.bg-white,
+.bg-[#f8f9fa],
+.bg-slate-50,
+.bg-slate-100 {
+  border-color: transparent !important;
+  border-width: 0px !important;
+}
+
+/* Preserve usability of form controls & tables with basic flat borders */
+input, 
+select, 
+textarea, 
+button,
+td,
+th {
+  border: 1px solid #ced4da !important;
+}
+
+/* Retain simple line breaks/dividers for clear tabular layout */
+.border-b {
+  border-bottom: 1px solid #dee2e6 !important;
+  border-top: none !important;
+  border-left: none !important;
+  border-right: none !important;
+}
+
+.border-t {
+  border-top: 1px solid #dee2e6 !important;
+  border-bottom: none !important;
+  border-left: none !important;
+  border-right: none !important;
+}
+
+/* Premium smooth fade-in with a subtle slide up for high performance hardware-accelerated animations on tab change */
+@keyframes premiumFadeIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-fade-in {
+  animation: premiumFadeIn 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards !important;
+  will-change: transform, opacity;
+}
+

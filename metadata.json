@@ -1,0 +1,6 @@
+{
+  "name": "Bộ Tính Chỉ Tiêu Quy Hoạch & FS Bất Động Sản",
+  "description": "Bộ công cụ chuyên nghiệp cho Giám đốc Thiết kế và Chuyên gia Quy hoạch nhằm tính toán nhanh các chỉ tiêu Feasibility Study (FS) cho dự án Bất động sản theo QCVN 01:2021/BXD, QCVN 04:2021/BXD và quy định thực tế tại TP.HCM, Đồng Nai.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
