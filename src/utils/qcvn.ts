@@ -271,6 +271,34 @@ export function calculateFS(input: FSInput): FSResult {
   let podiumGFA = 0;
   let towerGFA = 0;
 
+  // 1. Calculate average people per apartment first, as it is needed for GFA/Population planning
+  let avgPeoplePerApartment = 3.5;
+  let populationMethodDesc = 'Mặc định QCVN 04:2021/BXD (3.5 người/căn)';
+
+  if (input.useDetailedMix && input.bedroomMix && input.bedroomMix.length > 0) {
+    const isSoc = input.locality === 'tphcm' && input.projectName.toLowerCase().includes('xh') || false;
+    const localMix = calculateLocalPopulation(input.bedroomMix, input.locality, isSoc);
+    avgPeoplePerApartment = localMix.avgPeoplePerApartment;
+    populationMethodDesc = localMix.methodDescription + ` (Bình quân ${avgPeoplePerApartment.toFixed(2)} người/căn)`;
+  } else {
+    // Normal population calculation
+    if (input.locality === 'tphcm') {
+      avgPeoplePerApartment = 3.5;
+      populationMethodDesc = 'TP.HCM Cơ bản (Tính 3.5 người/căn)';
+    } else if (input.locality === 'dong_nai') {
+      avgPeoplePerApartment = 3.53;
+      populationMethodDesc = 'Đồng Nai Cơ bản (Tính 3.53 người/căn theo QĐ 09/2025)';
+    } else {
+      avgPeoplePerApartment = 3.5;
+      populationMethodDesc = 'QCVN Tiêu chuẩn (Tính 3.5 người/căn)';
+    }
+  }
+
+  // GFA & NSA Calculations
+  // GFA = (Đất x Mật độ khối đế x Số tầng đế) + (Đất x Mật độ khối tháp x Số tầng tháp) (Bỏ hầm & mái)
+  podiumGFA = 0;
+  const towerFloorGFAs: number[] = [];
+
   if (input.useCustomFloorRatios && input.customFloorRatios) {
     // Collect customized footprint % for each floor.
     // Index 0 to (podiumFloors - 1) are podium levels.
@@ -286,55 +314,91 @@ export function calculateFS(input: FSInput): FSResult {
       const customVal = input.customFloorRatios[idx];
       const ratio = (customVal !== undefined && customVal !== null) ? customVal : input.towerDensityProposed;
       const actualRatio = Math.min(ratio, qcvnDenseCalc.density);
-      towerGFA += landArea * (actualRatio / 100);
+      towerFloorGFAs.push(landArea * (actualRatio / 100));
     }
   } else {
     podiumGFA = landArea * (podiumDensityActual / 100) * input.podiumFloors;
-    towerGFA = landArea * (towerDensityActual / 100) * input.towerFloors;
+    const singleTowerFloorGFA = landArea * (towerDensityActual / 100);
+    for (let i = 0; i < input.towerFloors; i++) {
+      towerFloorGFAs.push(singleTowerFloorGFA);
+    }
   }
 
+  towerGFA = towerFloorGFAs.reduce((sum, val) => sum + val, 0);
   const totalGFA = podiumGFA + towerGFA;
 
-  // Assume residential shares
-  // By Vietnamese default custom setup, commercial NSA on podium could be calculated or podium GFA is shared.
-  // Tower GFA corresponds to the residential portion. Let's say:
-  const residentialGFA = towerGFA;
-  const commercialGFA = podiumGFA;
+  // Split Tower GFA into Commercial vs Residential
+  const efficiencyDecimal = input.efficiencyRate / 100;
+  const explicitCommercialFloors = Math.min(input.towerFloors, input.towerCommercialFloors || 0);
+  
+  // Default: Tower floors are residential except for explicit commercial tower floors
+  const towerFloorFunctions = Array(input.towerFloors).fill('residential');
+  for (let i = 0; i < explicitCommercialFloors; i++) {
+    towerFloorFunctions[i] = 'commercial';
+  }
+
+  let autoOptimizeApplied = false;
+
+  if (input.autoOptimizeGFAForPopulationCap && input.maxPopulationCap && input.maxPopulationCap > 0) {
+    // Total maximum apartments allowed based on population cap
+    const maxApartmentsAllowed = Math.floor(input.maxPopulationCap / avgPeoplePerApartment);
+    
+    // Scan from top of tower to bottom to allocate residential floors so we fit in population cap
+    let accumulatedApartments = 0;
+    const optimizedFloorFunctions = Array(input.towerFloors).fill('commercial');
+    
+    for (let i = input.towerFloors - 1; i >= 0; i--) {
+      // Respect explicit commercial floors set by user
+      if (i < explicitCommercialFloors) {
+        optimizedFloorFunctions[i] = 'commercial';
+        continue;
+      }
+      
+      const floorGFA = towerFloorGFAs[i];
+      const floorNSA = floorGFA * efficiencyDecimal;
+      const floorApartments = floorNSA / input.avgApartmentArea;
+      
+      if (accumulatedApartments + floorApartments <= maxApartmentsAllowed) {
+        optimizedFloorFunctions[i] = 'residential';
+        accumulatedApartments += floorApartments;
+      } else {
+        optimizedFloorFunctions[i] = 'commercial';
+        autoOptimizeApplied = true;
+      }
+    }
+    
+    for (let i = 0; i < input.towerFloors; i++) {
+      towerFloorFunctions[i] = optimizedFloorFunctions[i];
+    }
+  }
+
+  // Calculate final floor counts and GFAs based on resolved function for each floor
+  let towerResidentialGFA = 0;
+  let towerCommercialGFA = 0;
+  let towerCommercialFloorsActual = 0;
+  let towerResidentialFloorsActual = 0;
+
+  for (let i = 0; i < input.towerFloors; i++) {
+    if (towerFloorFunctions[i] === 'residential') {
+      towerResidentialGFA += towerFloorGFAs[i];
+      towerResidentialFloorsActual++;
+    } else {
+      towerCommercialGFA += towerFloorGFAs[i];
+      towerCommercialFloorsActual++;
+    }
+  }
+
+  const residentialGFA = towerResidentialGFA;
+  const commercialGFA = podiumGFA + towerCommercialGFA;
   
   // NSA = Residential GFA * efficiency coefficient (default 78%)
-  const efficiencyDecimal = input.efficiencyRate / 100;
   const residentialNSA = residentialGFA * efficiencyDecimal;
-  const commercialNSA = commercialGFA * 0.70; // Assumed 70% efficiency for commercial podium
+  const commercialNSA = commercialGFA * 0.70; // Assumed 70% efficiency for commercial areas
   const totalNSA = residentialNSA; // Centred on Residential Net Sellable Area for population calculation
 
-  // Apartments & Population
-  // Số lượng căn hộ = NSA khối ở / Diện tích thông thủy trung bình
+  // Apartments & Population based on final residential NSA
   const totalApartments = Math.round(residentialNSA / input.avgApartmentArea);
-
-  let totalPopulation = 0;
-  let avgPeoplePerApartment = 3.5;
-  let populationMethodDesc = 'Mặc định QCVN 04:2021/BXD (3.5 người/căn)';
-
-  if (input.useDetailedMix && input.bedroomMix && input.bedroomMix.length > 0) {
-    const isSoc = input.locality === 'tphcm' && input.projectName.toLowerCase().includes('xh') || false;
-    const localMix = calculateLocalPopulation(input.bedroomMix, input.locality, isSoc);
-    avgPeoplePerApartment = localMix.avgPeoplePerApartment;
-    totalPopulation = Math.round(totalApartments * avgPeoplePerApartment);
-    populationMethodDesc = localMix.methodDescription + ` (Bình quân ${avgPeoplePerApartment.toFixed(2)} người/căn)`;
-  } else {
-    // Normal population calculation
-    if (input.locality === 'tphcm') {
-      avgPeoplePerApartment = 3.5;
-      populationMethodDesc = 'TP.HCM Cơ bản (Tính 3.5 người/căn)';
-    } else if (input.locality === 'dong_nai') {
-      avgPeoplePerApartment = 3.53;
-      populationMethodDesc = 'Đồng Nai Cơ bản (Tính 3.53 người/căn theo QĐ 09/2025)';
-    } else {
-      avgPeoplePerApartment = 3.5;
-      populationMethodDesc = 'QCVN Tiêu chuẩn (Tính 3.5 người/căn)';
-    }
-    totalPopulation = Math.round(totalApartments * avgPeoplePerApartment);
-  }
+  const totalPopulation = Math.round(totalApartments * avgPeoplePerApartment);
 
   // Parking Space Calculations
   // Chỗ đỗ ô tô: Tối thiểu 20m2 đỗ xe cho mỗi 100m2 diện tích sử dụng (NSA) căn hộ.
@@ -486,6 +550,12 @@ export function calculateFS(input: FSInput): FSResult {
     
     residentialGFA,
     commercialGFA,
+
+    towerCommercialGFA,
+    towerResidentialGFA,
+    towerCommercialFloorsActual,
+    towerResidentialFloorsActual,
+    autoOptimizeApplied,
     
     residentialNSA,
     commercialNSA,

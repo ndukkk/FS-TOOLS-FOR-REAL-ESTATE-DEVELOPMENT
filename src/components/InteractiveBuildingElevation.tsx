@@ -15,6 +15,7 @@ import {
   FileText 
 } from 'lucide-react';
 import { FSInput, FSResult } from '../types';
+import { calculateQCVNDensity } from '../utils/qcvn';
 
 interface InteractiveBuildingElevationProps {
   input: FSInput;
@@ -39,6 +40,7 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
   const [hoveredFloorId, setHoveredFloorId] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<'all' | 'tower' | 'podium' | 'basement'>('all');
   const [isSummarized, setIsSummarized] = useState<boolean>(false);
+  const [viewMode, setViewMode] = useState<'elevation' | 'trendline'>('elevation');
 
   // Core dimensional math
   const landArea = input.landArea;
@@ -88,17 +90,24 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
       density: towerDensityActual * 0.15,
     });
 
-    // 2. TOWER FLOORS (Căn hộ)
+    // 2. TOWER FLOORS (Căn hộ & Thương mại tháp)
     // If building is high-rise (e.g. above 25 floors or total height > 80m), we designate a mid tower floor as refuge/mechanical (Tầng lánh nạn)
     // Vietnam standard QCVN 06:2022/BXD: High rise above 100m needs a dedicated refuge floor (Tầng lánh nạn) every 30-40 floors
     const refugeFloorNum = totalAboveHeight > 80 && numTowerFloors > 20 
       ? numPodiumFloors + Math.round(numTowerFloors * 0.5) 
       : -1;
 
+    const towerCommFloors = result.towerCommercialFloorsActual !== undefined 
+      ? result.towerCommercialFloorsActual 
+      : (input.towerCommercialFloors || 0);
+
     for (let i = numTowerFloors; i >= 1; i--) {
       const activeFloorNum = numPodiumFloors + i;
       const elBottom = (numPodiumFloors * podiumHeight) + ((i - 1) * towerHeight);
       const elTop = elBottom + towerHeight;
+
+      // Check if this tower floor is commercial
+      const isTowerCommercial = i <= towerCommFloors;
 
       if (activeFloorNum === refugeFloorNum) {
         list.push({
@@ -114,6 +123,21 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
           elevationTop: elTop,
           density: towerDensityActual,
         });
+      } else if (isTowerCommercial) {
+        list.push({
+          id: `floor-${activeFloorNum}`,
+          floorNumber: activeFloorNum,
+          label: `Tầng ${activeFloorNum}`,
+          type: 'tower',
+          usage: `Thương mại - Văn phòng Khối Tháp (Tower Commercial / Office)`,
+          gfa: typicalTowerGFA,
+          nsa: typicalTowerGFA * commEfficiency,
+          height: towerHeight,
+          elevationBottom: elBottom,
+          elevationTop: elTop,
+          density: towerDensityActual,
+          isCommercial: true,
+        } as any);
       } else {
         list.push({
           id: `floor-${activeFloorNum}`,
@@ -224,21 +248,39 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
       color: string;
     }[] = [];
 
-    // Tower group
-    const towerFloorsOnly = floorsData.filter(f => f.type === 'tower');
-    if (towerFloorsOnly.length > 0) {
+    // Tower Residential group
+    const towerResiOnly = floorsData.filter(f => f.type === 'tower' && !(f as any).isCommercial);
+    if (towerResiOnly.length > 0) {
       groups.push({
-        title: 'Phân khu Khối tháp Căn hộ',
-        range: `Tầng ${towerFloorsOnly[towerFloorsOnly.length - 1].floorNumber} - Tầng ${towerFloorsOnly[0].floorNumber}`,
-        qty: towerFloorsOnly.length,
-        type: 'Chung cư cao cấp',
+        title: 'Phân khu Khối tháp Căn hộ Ở',
+        range: `Tầng ${towerResiOnly[towerResiOnly.length - 1].floorNumber} - Tầng ${towerResiOnly[0].floorNumber}`,
+        qty: towerResiOnly.length,
+        type: 'Chung cư cao cấp / Ở',
         avgGfa: typicalTowerGFA,
         avgNsa: typicalTowerGFA * residEfficiency,
-        totalGfa: towerFloorsOnly.reduce((sum, f) => sum + f.gfa, 0),
-        totalNsa: towerFloorsOnly.reduce((sum, f) => sum + f.nsa, 0),
+        totalGfa: towerResiOnly.reduce((sum, f) => sum + f.gfa, 0),
+        totalNsa: towerResiOnly.reduce((sum, f) => sum + f.nsa, 0),
         height: towerHeight,
-        elevation: `+${towerFloorsOnly[towerFloorsOnly.length - 1].elevationBottom.toFixed(1)}m đến +${towerFloorsOnly[0].elevationTop.toFixed(1)}m`,
+        elevation: `+${towerResiOnly[towerResiOnly.length - 1].elevationBottom.toFixed(1)}m đến +${towerResiOnly[0].elevationTop.toFixed(1)}m`,
         color: 'bg-sky-500/10 text-sky-700 border-sky-200'
+      });
+    }
+
+    // Tower Commercial group
+    const towerCommOnly = floorsData.filter(f => f.type === 'tower' && (f as any).isCommercial);
+    if (towerCommOnly.length > 0) {
+      groups.push({
+        title: 'Phân khu Khối tháp Thương mại / Văn phòng',
+        range: `Tầng ${towerCommOnly[towerCommOnly.length - 1].floorNumber} - Tầng ${towerCommOnly[0].floorNumber}`,
+        qty: towerCommOnly.length,
+        type: 'Thương mại - Retail - Văn phòng Tháp',
+        avgGfa: typicalTowerGFA,
+        avgNsa: typicalTowerGFA * commEfficiency,
+        totalGfa: towerCommOnly.reduce((sum, f) => sum + f.gfa, 0),
+        totalNsa: towerCommOnly.reduce((sum, f) => sum + f.nsa, 0),
+        height: towerHeight,
+        elevation: `+${towerCommOnly[towerCommOnly.length - 1].elevationBottom.toFixed(1)}m đến +${towerCommOnly[0].elevationTop.toFixed(1)}m`,
+        color: 'bg-indigo-500/10 text-indigo-700 border-indigo-200'
       });
     }
 
@@ -301,6 +343,117 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
     return groups;
   }, [floorsData, typicalTowerGFA, typicalPodiumGFA, typicalBasementGFA, residEfficiency, towerHeight, podiumHeight, basementHeight]);
 
+  // Compute trendline parameters (Y1: Max QCVN tower density, Y2: overall Above Ground GFA Efficiency) for tower height 10 to 60 floors
+  const trendlineData = useMemo(() => {
+    const points = [];
+    const maxPodiumDenseLimit = result.maxPodiumDensityLimit || 40;
+    
+    for (let tf = 10; tf <= 60; tf++) {
+      const totalHeight = (input.podiumFloors * input.podiumFloorHeight) + (tf * input.towerFloorHeight);
+      const qcvnDense = calculateQCVNDensity(input.landArea, totalHeight, input.projectType);
+      const maxTowerDensity = qcvnDense.density;
+      
+      const clampedTowerDensity = Math.min(input.towerDensityProposed, maxTowerDensity);
+      
+      const singlePodiumGFA = input.landArea * (Math.min(input.podiumDensityProposed, maxPodiumDenseLimit) / 100);
+      const podiumGFA = singlePodiumGFA * input.podiumFloors;
+      const typicalTowerGFAVal = input.landArea * (clampedTowerDensity / 100);
+      const towerGFAVal = typicalTowerGFAVal * tf;
+      const totalAboveGFAVal = podiumGFA + towerGFAVal;
+      
+      const hasRefugeVal = totalHeight > 80 && tf > 20;
+      
+      const residentialNSAVal = typicalTowerGFAVal * (tf - (hasRefugeVal ? 1 : 0)) * (input.efficiencyRate / 100);
+      const commercialNSAVal = podiumGFA * 0.70;
+      const totalNSAVal = residentialNSAVal + commercialNSAVal;
+      
+      const gfaEfficiencyVal = totalAboveGFAVal > 0 ? (totalNSAVal / totalAboveGFAVal) * 100 : 0;
+      
+      points.push({
+        towerFloors: tf,
+        totalHeight,
+        maxTowerDensity,
+        gfaEfficiency: gfaEfficiencyVal,
+        hasRefuge: hasRefugeVal
+      });
+    }
+    return points;
+  }, [
+    input.landArea,
+    input.projectType,
+    input.podiumFloors,
+    input.podiumFloorHeight,
+    input.towerFloorHeight,
+    input.towerDensityProposed,
+    input.podiumDensityProposed,
+    result.maxPodiumDensityLimit,
+    input.efficiencyRate
+  ]);
+
+  const currentPoint = useMemo(() => {
+    const tf = input.towerFloors;
+    const maxPodiumDenseLimit = result.maxPodiumDensityLimit || 40;
+    const totalHeight = (input.podiumFloors * input.podiumFloorHeight) + (tf * input.towerFloorHeight);
+    const qcvnDense = calculateQCVNDensity(input.landArea, totalHeight, input.projectType);
+    const maxTowerDensity = qcvnDense.density;
+    
+    const clampedTowerDensity = Math.min(input.towerDensityProposed, maxTowerDensity);
+    
+    const singlePodiumGFA = input.landArea * (Math.min(input.podiumDensityProposed, maxPodiumDenseLimit) / 100);
+    const podiumGFA = singlePodiumGFA * input.podiumFloors;
+    const typicalTowerGFAVal = input.landArea * (clampedTowerDensity / 100);
+    const towerGFAVal = typicalTowerGFAVal * tf;
+    const totalAboveGFAVal = podiumGFA + towerGFAVal;
+    
+    const hasRefugeVal = totalHeight > 80 && tf > 20;
+    
+    const residentialNSAVal = typicalTowerGFAVal * (tf - (hasRefugeVal ? 1 : 0)) * (input.efficiencyRate / 100);
+    const commercialNSAVal = podiumGFA * 0.70;
+    const totalNSAVal = residentialNSAVal + commercialNSAVal;
+    
+    const gfaEfficiencyVal = totalAboveGFAVal > 0 ? (totalNSAVal / totalAboveGFAVal) * 100 : 0;
+    
+    return {
+      towerFloors: tf,
+      totalHeight,
+      maxTowerDensity,
+      gfaEfficiency: gfaEfficiencyVal,
+      hasRefuge: hasRefugeVal
+    };
+  }, [
+    input.landArea,
+    input.projectType,
+    input.podiumFloors,
+    input.podiumFloorHeight,
+    input.towerFloors,
+    input.towerFloorHeight,
+    input.towerDensityProposed,
+    input.podiumDensityProposed,
+    result.maxPodiumDensityLimit,
+    input.efficiencyRate
+  ]);
+
+  // SVG drawing dimensions & bounding calculations
+  const getXCoord = (floors: number) => 40 + ((floors - 10) / (60 - 10)) * (360 - 40);
+  const getY1Coord = (dens: number) => 200 - ((dens - 10) / (70 - 10)) * (200 - 20);
+  const getY2Coord = (eff: number) => 200 - ((eff - 50) / (85 - 50)) * (200 - 20);
+
+  const dDensity = useMemo(() => {
+    return trendlineData.map((pt, index) => {
+      const x = getXCoord(pt.towerFloors);
+      const y = getY1Coord(pt.maxTowerDensity);
+      return `${index === 0 ? 'M' : 'L'} ${x} ${y}`;
+    }).join(' ');
+  }, [trendlineData]);
+
+  const dEfficiency = useMemo(() => {
+    return trendlineData.map((pt, index) => {
+      const x = getXCoord(pt.towerFloors);
+      const y = getY2Coord(pt.gfaEfficiency);
+      return `${index === 0 ? 'M' : 'L'} ${x} ${y}`;
+    }).join(' ');
+  }, [trendlineData]);
+
   // Max dimension calculations to scale the viewport proportionately
   // Find extreme heights
   const minElevation = floorsData.length > 0 ? floorsData[floorsData.length - 1].elevationBottom : -10;
@@ -311,7 +464,7 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 w-full items-stretch">
       
       {/* COLUMN 1: PROPORTIONAL 2D ELEVATION DISPLAY MODEL (S_đế vs S_tháp) */}
-      <div className="lg:col-span-5 bg-[#0f172a] rounded-lg border border-[#1e293b] p-5 flex flex-col justify-between relative shadow-xl min-h-[460px]">
+      <div className="lg:col-span-4 bg-[#0f172a] rounded-lg border border-[#1e293b] p-5 flex flex-col justify-between relative shadow-xl min-h-[460px]">
         
         {/* MODEL COMPASS META HEADER */}
         <div className="flex justify-between items-start mb-4 select-none">
@@ -330,138 +483,390 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
           </div>
         </div>
 
-        {/* PROPORTIONAL SCHEMATIC DRAWING VIEWER */}
-        <div className="flex-1 flex flex-col justify-end items-center relative py-6 px-2 overflow-hidden w-full select-none bg-slate-950/40 rounded border border-slate-900 min-h-[300px]">
-          
-          {/* TOP SKY GRADIENT */}
-          <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-sky-950/20 to-transparent pointer-events-none" />
-
-          {/* BACKGROUND ELEVATION CALIBRATE RULERS */}
-          <div className="absolute left-2.5 inset-y-10 w-px border-l border-dashed border-slate-800 pointer-events-none flex flex-col justify-between text-[8px] font-mono text-slate-500">
-            <div>+{totalPhysicalHeight.toFixed(0)}m</div>
-            <div>+{(totalPhysicalHeight * 0.75).toFixed(0)}m</div>
-            <div>+{(totalPhysicalHeight * 0.50).toFixed(0)}m</div>
-            <div>+{(totalPhysicalHeight * 0.25).toFixed(0)}m</div>
-            <div className="text-emerald-500 font-bold">±0.00 (Mặt đất)</div>
-            <div>-${(numBasementFloors * basementHeight).toFixed(0)}m</div>
-          </div>
-
-          {/* DYNAMIC SCALED CROSS-BUILDING */}
-          <div className="w-full flex-1 max-w-[280px] flex flex-col justify-end items-center relative mt-4 h-full">
-            
-            {/* 1. ROOF TOP VENT / CRANE VECTOR ACCENT */}
-            <div className="w-10 h-3 border-x border-slate-700 flex justify-center items-end relative z-20">
-              <div className="w-px h-6 bg-red-400 absolute top-[-10px] animate-pulse">
-                <span className="absolute top-0 left-[-1.5px] w-1 h-1 rounded-full bg-red-400 inline-block" />
-              </div>
-            </div>
-
-            {/* 2. ABOVE GROUND FLOORS STACK (TOWER + PODIUM) */}
-            <div className="w-full flex flex-col justify-end items-center relative z-10">
-              {floorsData.map((floor) => {
-                const isHovered = hoveredFloorId === floor.id;
-                
-                // Calculate display height on screen. 
-                // We map total buildingHeightSpan (e.g. 100m) to say 280px total view height
-                const scaledHeightPx = Math.max(2, (floor.height / buildingHeightSpan) * 260);
-
-                // Calculate horizontal width based on proportional densities!
-                // This directly achieves the requested constraint: "thể hiện đúng tỉ lệ giữa khối tháp và khối đế"
-                let widthPct = 100;
-                let bgStyleColorClass = '';
-                let borderStyleClass = '';
-
-                if (floor.type === 'roof') {
-                  widthPct = Math.min(85, Math.max(25, towerDensityActual * 1.3));
-                  bgStyleColorClass = isHovered ? 'bg-slate-700' : 'bg-slate-800';
-                  borderStyleClass = 'border-slate-600';
-                } else if (floor.type === 'refuge') {
-                  widthPct = Math.min(90, Math.max(30, towerDensityActual * 1.5));
-                  bgStyleColorClass = isHovered 
-                    ? 'bg-rose-500/70 border-rose-400' 
-                    : 'bg-rose-600/40 border-rose-500/60';
-                  borderStyleClass = 'border-rose-400 animate-pulse';
-                } else if (floor.type === 'tower') {
-                  widthPct = Math.min(90, Math.max(25, towerDensityActual * 1.5));
-                  bgStyleColorClass = isHovered 
-                    ? 'bg-sky-400/95 shadow-md shadow-sky-500/15' 
-                    : 'bg-sky-600/65';
-                  borderStyleClass = isHovered ? 'border-sky-300' : 'border-sky-700/60';
-                } else if (floor.type === 'podium') {
-                  widthPct = Math.min(98, Math.max(35, podiumDensityActual * 1.5));
-                  bgStyleColorClass = isHovered 
-                    ? 'bg-amber-400/95 shadow-md shadow-amber-500/20' 
-                    : 'bg-amber-500/65';
-                  borderStyleClass = isHovered ? 'border-amber-300' : 'border-amber-600/60';
-                } else if (floor.type === 'basement') {
-                  widthPct = Math.min(98, Math.max(40, input.basementDensity * 1.0));
-                  bgStyleColorClass = isHovered 
-                    ? 'bg-emerald-400/95 shadow-md' 
-                    : 'bg-slate-600/80';
-                  borderStyleClass = isHovered ? 'border-emerald-300' : 'border-slate-500';
-                }
-
-                return (
-                  <div
-                    key={floor.id}
-                    onMouseEnter={() => setHoveredFloorId(floor.id)}
-                    onMouseLeave={() => setHoveredFloorId(null)}
-                    style={{ 
-                      width: `${widthPct}%`, 
-                      height: `${scaledHeightPx}px`,
-                      margin: '0.5px 0' // Subtle joint gap line
-                    }}
-                    className={`transition-all duration-150 cursor-pointer border-t border-x ${borderStyleClass} ${bgStyleColorClass} flex items-center justify-center relative group`}
-                  >
-                    
-                    {/* Tiny Windows grid decorations inside each typical floor */}
-                    {floor.type === 'tower' && (
-                      <div className="absolute inset-0 grid grid-cols-6 gap-0.5 opacity-25 p-0.5 pointer-events-none">
-                        {Array.from({ length: 6 }).map((_, fIdx) => (
-                          <div key={fIdx} className="bg-slate-100 rounded-xs h-full" />
-                        ))}
-                      </div>
-                    )}
-
-                    {floor.type === 'podium' && (
-                      <div className="absolute inset-0 grid grid-cols-12 gap-0.5 opacity-30 p-0.5 pointer-events-none">
-                        {Array.from({ length: 12 }).map((_, fIdx) => (
-                          <div key={fIdx} className="bg-amber-100 rounded-sm h-full" />
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Left & Right vertical core/shearglow lines to signify stability */}
-                    {floor.type === 'tower' && (
-                      <div className="absolute left-1/4 h-full w-[2px] bg-sky-900/40 pointer-events-none" />
-                    )}
-
-                    {/* TEXT LABELS OVERLAID ON SIGNIFICANT HOVER / TALL TYPICAL FLOORS */}
-                    {isHovered && (
-                      <span className="absolute text-[8px] tracking-tighter text-slate-950 font-bold z-30 pointer-events-none px-1 bg-white/90 rounded-xs uppercase leading-none transform -translate-y-1/2 top-1/2 truncate border border-slate-300">
-                        {floor.label}: {Math.round(floor.gfa).toLocaleString()}m²
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* 3. GROUND REGION LINE (0.00m DATUM) */}
-            <div className="w-full relative z-20 flex items-center">
-              <div className="w-full h-1 bg-[#1e293b] border-y border-emerald-500 relative flex justify-between items-center px-1">
-                <span className="text-[7px] font-mono text-emerald-400 font-bold uppercase tracking-widest skew-x-12">GROUND ±0.00</span>
-                <span className="text-[7px] font-mono text-slate-400 shrink-0 select-none">MẶT ĐẤT</span>
-              </div>
-            </div>
-
-          </div>
-
+        {/* VIEW MODE REGULATOR TABS */}
+        <div className="flex bg-slate-900/90 p-1 border border-slate-800 rounded-md mb-3 select-none">
+          <button 
+            type="button"
+            onClick={() => setViewMode('elevation')}
+            className={`flex-1 py-1.5 text-[10px] font-extrabold text-center uppercase tracking-wider rounded transition-all cursor-pointer ${viewMode === 'elevation' ? 'bg-[#0056b3] text-white shadow-sm' : 'text-slate-400 hover:text-slate-100'}`}
+          >
+            🏢 Mô hình Mặt đứng
+          </button>
+          <button 
+            type="button"
+            onClick={() => setViewMode('trendline')}
+            className={`flex-1 py-1.5 text-[10px] font-extrabold text-center uppercase tracking-wider rounded transition-all cursor-pointer ${viewMode === 'trendline' ? 'bg-[#0056b3] text-white shadow-sm' : 'text-slate-400 hover:text-slate-100'}`}
+          >
+            📈 Xu hướng QCVN &amp; Sàn
+          </button>
         </div>
+
+        {viewMode === 'elevation' ? (
+          /* PROPORTIONAL SCHEMATIC DRAWING VIEWER */
+          <div className="flex-1 flex flex-col justify-end items-center relative py-6 px-2 overflow-hidden w-full select-none bg-slate-950/40 rounded border border-slate-900 min-h-[300px]">
+            
+            {/* TOP SKY GRADIENT */}
+            <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-sky-950/20 to-transparent pointer-events-none" />
+
+            {/* BACKGROUND ELEVATION CALIBRATE RULERS */}
+            <div className="absolute left-2.5 inset-y-10 w-px border-l border-dashed border-slate-800 pointer-events-none flex flex-col justify-between text-[8px] font-mono text-slate-500">
+              <div>+{totalPhysicalHeight.toFixed(0)}m</div>
+              <div>+{(totalPhysicalHeight * 0.75).toFixed(0)}m</div>
+              <div>+{(totalPhysicalHeight * 0.50).toFixed(0)}m</div>
+              <div>+{(totalPhysicalHeight * 0.25).toFixed(0)}m</div>
+              <div className="text-emerald-500 font-bold">±0.00 (Mặt đất)</div>
+              <div>-${(numBasementFloors * basementHeight).toFixed(0)}m</div>
+            </div>
+
+            {/* DYNAMIC SCALED CROSS-BUILDING */}
+            <div className="w-full flex-1 max-w-[280px] flex flex-col justify-end items-center relative mt-4 h-full">
+              
+              {/* 1. ROOF TOP VENT / CRANE VECTOR ACCENT */}
+              <div className="w-10 h-3 border-x border-slate-700 flex justify-center items-end relative z-20">
+                <div className="w-px h-6 bg-red-400 absolute top-[-10px] animate-pulse">
+                  <span className="absolute top-0 left-[-1.5px] w-1 h-1 rounded-full bg-red-400 inline-block" />
+                </div>
+              </div>
+
+              {/* 2. ABOVE GROUND FLOORS STACK (TOWER + PODIUM) */}
+              <div className="w-full flex flex-col justify-end items-center relative z-10">
+                {floorsData.map((floor) => {
+                  const isHovered = hoveredFloorId === floor.id;
+                  
+                  // Calculate display height on screen. 
+                  // We map total buildingHeightSpan (e.g. 100m) to say 280px total view height
+                  const scaledHeightPx = Math.max(2, (floor.height / buildingHeightSpan) * 260);
+
+                  // Calculate horizontal width based on proportional densities!
+                  // This directly achieves the requested constraint: "thể hiện đúng tỉ lệ giữa khối tháp và khối đế"
+                  let widthPct = 100;
+                  let bgStyleColorClass = '';
+                  let borderStyleClass = '';
+
+                  if (floor.type === 'roof') {
+                    widthPct = Math.min(85, Math.max(25, towerDensityActual * 1.3));
+                    bgStyleColorClass = isHovered ? 'bg-slate-700' : 'bg-slate-800';
+                    borderStyleClass = 'border-slate-600';
+                  } else if (floor.type === 'refuge') {
+                    widthPct = Math.min(90, Math.max(30, towerDensityActual * 1.5));
+                    bgStyleColorClass = isHovered 
+                      ? 'bg-rose-500/70 border-rose-400' 
+                      : 'bg-rose-600/40 border-rose-500/60';
+                    borderStyleClass = 'border-rose-400 animate-pulse';
+                  } else if (floor.type === 'tower') {
+                    widthPct = Math.min(90, Math.max(25, towerDensityActual * 1.5));
+                    if ((floor as any).isCommercial) {
+                      bgStyleColorClass = isHovered 
+                        ? 'bg-indigo-400/95 shadow-md shadow-indigo-500/15' 
+                        : 'bg-indigo-600/65';
+                      borderStyleClass = isHovered ? 'border-indigo-300' : 'border-indigo-700/60';
+                    } else {
+                      bgStyleColorClass = isHovered 
+                        ? 'bg-sky-400/95 shadow-md shadow-sky-500/15' 
+                        : 'bg-sky-600/65';
+                      borderStyleClass = isHovered ? 'border-sky-300' : 'border-sky-700/60';
+                    }
+                  } else if (floor.type === 'podium') {
+                    widthPct = Math.min(98, Math.max(35, podiumDensityActual * 1.5));
+                    bgStyleColorClass = isHovered 
+                      ? 'bg-amber-400/95 shadow-md shadow-amber-500/20' 
+                      : 'bg-amber-500/65';
+                    borderStyleClass = isHovered ? 'border-amber-300' : 'border-amber-600/60';
+                  } else if (floor.type === 'basement') {
+                    widthPct = Math.min(98, Math.max(40, input.basementDensity * 1.0));
+                    bgStyleColorClass = isHovered 
+                      ? 'bg-emerald-400/95 shadow-md' 
+                      : 'bg-slate-600/80';
+                    borderStyleClass = isHovered ? 'border-emerald-300' : 'border-slate-500';
+                  }
+
+                  return (
+                    <div
+                      key={floor.id}
+                      onMouseEnter={() => setHoveredFloorId(floor.id)}
+                      onMouseLeave={() => setHoveredFloorId(null)}
+                      style={{ 
+                        width: `${widthPct}%`, 
+                        height: `${scaledHeightPx}px`,
+                        margin: '0.5px 0', // Subtle joint gap line
+                        transition: 'width 600ms cubic-bezier(0.16, 1, 0.3, 1), height 600ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, border-color 150ms ease'
+                      }}
+                      className={`cursor-pointer border-t border-x ${borderStyleClass} ${bgStyleColorClass} flex items-center justify-center relative group`}
+                    >
+                      
+                      {/* Tiny Windows grid decorations inside each typical floor */}
+                      {floor.type === 'tower' && (
+                        <div className="absolute inset-0 grid grid-cols-6 gap-0.5 opacity-25 p-0.5 pointer-events-none">
+                          {Array.from({ length: 6 }).map((_, fIdx) => (
+                            <div key={fIdx} className="bg-slate-100 rounded-xs h-full" />
+                          ))}
+                        </div>
+                      )}
+
+                      {floor.type === 'podium' && (
+                        <div className="absolute inset-0 grid grid-cols-12 gap-0.5 opacity-30 p-0.5 pointer-events-none">
+                          {Array.from({ length: 12 }).map((_, fIdx) => (
+                            <div key={fIdx} className="bg-amber-100 rounded-sm h-full" />
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Left & Right vertical core/shearglow lines to signify stability */}
+                      {floor.type === 'tower' && (
+                        <div className="absolute left-1/4 h-full w-[2px] bg-sky-900/40 pointer-events-none" />
+                      )}
+
+                      {/* TEXT LABELS OVERLAID ON SIGNIFICANT HOVER / TALL TYPICAL FLOORS */}
+                      {isHovered && (
+                        <span className="absolute text-[8px] tracking-tighter text-slate-950 font-bold z-30 pointer-events-none px-1 bg-white/90 rounded-xs uppercase leading-none transform -translate-y-1/2 top-1/2 truncate border border-slate-300">
+                          {floor.label}: {Math.round(floor.gfa).toLocaleString()}m²
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 3. GROUND REGION LINE (0.00m DATUM) */}
+              <div className="w-full relative z-20 flex items-center">
+                <div className="w-full h-1 bg-[#1e293b] border-y border-emerald-500 relative flex justify-between items-center px-1">
+                  <span className="text-[7px] font-mono text-emerald-400 font-bold uppercase tracking-widest skew-x-12">GROUND ±0.00</span>
+                  <span className="text-[7px] font-mono text-slate-400 shrink-0 select-none">MẶT ĐẤT</span>
+                </div>
+              </div>
+
+            </div>
+
+          </div>
+        ) : (
+          /* DYNAMIC TRENDLINE OVERLAY VIEWER */
+          <div className="flex-1 flex flex-col justify-between relative p-4 select-none bg-slate-950/90 rounded border border-slate-900 min-h-[300px]">
+            {/* Chart Title and Quick Metric */}
+            <div className="flex justify-between items-center text-[10px] text-slate-300 font-medium select-none border-b border-slate-800/60 pb-1.5 mb-2 shrink-0">
+              <span className="font-sans font-bold flex items-center gap-1"><Layers className="w-3.5 h-3.5 text-emerald-400" /> QUAN HỆ MẬT ĐỘ THÁP &amp; HIỆU SUẤT SÀN (GFA)</span>
+              <span className="font-mono text-[9px] bg-sky-500/10 text-sky-400 px-1 py-0.2 rounded border border-sky-500/20">Biên độ: 10T - 60T</span>
+            </div>
+
+            {/* SVG Plot */}
+            <div className="flex-1 w-full relative">
+              <svg viewBox="0 0 400 220" className="w-full h-full text-slate-400" preserveAspectRatio="none">
+                {/* Defs for gradients */}
+                <defs>
+                  <linearGradient id="densGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.25" />
+                    <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.0" />
+                  </linearGradient>
+                  <linearGradient id="effGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#22c55e" stopOpacity="0.15" />
+                    <stop offset="100%" stopColor="#22c55e" stopOpacity="0.0" />
+                  </linearGradient>
+                </defs>
+
+                {/* Grid Lines */}
+                <line x1="40" y1="20" x2="360" y2="20" stroke="#1e293b" strokeWidth="1" />
+                <line x1="40" y1="65" x2="360" y2="65" stroke="#1e293b" strokeWidth="1" />
+                <line x1="40" y1="110" x2="360" y2="110" stroke="#1e293b" strokeWidth="1" />
+                <line x1="40" y1="155" x2="360" y2="155" stroke="#1e293b" strokeWidth="1" />
+                <line x1="40" y1="200" x2="360" y2="200" stroke="#334155" strokeWidth="1" />
+
+                {/* X Axis Vertical Grid Lines (every 10 floors) */}
+                {[10, 20, 30, 40, 50, 60].map(val => (
+                  <line 
+                    key={val}
+                    x1={getXCoord(val)} 
+                    y1="20" 
+                    x2={getXCoord(val)} 
+                    y2="200" 
+                    stroke="#1e293b" 
+                    strokeWidth="1" 
+                    strokeDasharray="2,2" 
+                  />
+                ))}
+
+                {/* Vietnam PCCC QCVN 06 Refuge Trigger Strip (when Height > 80m and Floors > 20, usually >= 21 floors) */}
+                <rect 
+                  x={getXCoord(21)} 
+                  y="20" 
+                  width={Math.max(0, 360 - getXCoord(21))} 
+                  height="180" 
+                  fill="#ef4444" 
+                  fillOpacity="0.05" 
+                  className="transition-all"
+                />
+                <line 
+                  x1={getXCoord(21)} 
+                  y1="20" 
+                  x2={getXCoord(21)} 
+                  y2="200" 
+                  stroke="#ef4444" 
+                  strokeWidth="1.2" 
+                  strokeDasharray="3,3" 
+                />
+                
+                {/* SVG trend lines */}
+                {/* Fill area under max density */}
+                <path 
+                  d={`${dDensity} L ${getXCoord(60)} 200 L 40 200 Z`}
+                  fill="url(#densGrad)"
+                />
+                {/* Draw max density line */}
+                <path 
+                  d={dDensity} 
+                  fill="none" 
+                  stroke="#38bdf8" 
+                  strokeWidth="2.5" 
+                  strokeLinecap="round"
+                />
+                
+                {/* Fill area under efficiency */}
+                <path 
+                  d={`${dEfficiency} L ${getXCoord(60)} 200 L 40 200 Z`}
+                  fill="url(#effGrad)"
+                />
+                {/* Draw GFA efficiency line */}
+                <path 
+                  d={dEfficiency} 
+                  fill="none" 
+                  stroke="#22c55e" 
+                  strokeWidth="2.5" 
+                  strokeLinecap="round"
+                />
+
+                {/* X Axis labels */}
+                {[10, 20, 30, 40, 50, 60].map(val => (
+                  <text 
+                    key={val}
+                    x={getXCoord(val)} 
+                    y="214" 
+                    fill="#94a3b8" 
+                    fontSize="8.5" 
+                    fontFamily="monospace"
+                    textAnchor="middle"
+                    fontWeight="bold"
+                  >
+                    {val}T
+                  </text>
+                ))}
+
+                {/* Y Axis Left labels (Density Limit 10% - 70%) */}
+                {[10, 25, 40, 55, 70].map(val => (
+                  <text 
+                    key={val}
+                    x="35" 
+                    y={getY1Coord(val) + 3} 
+                    fill="#38bdf8" 
+                    fontSize="8.5" 
+                    fontFamily="monospace"
+                    textAnchor="end"
+                    fontWeight="bold"
+                  >
+                    {val}%
+                  </text>
+                ))}
+
+                {/* Y Axis Right labels (GFA Efficiency 50% - 85%) */}
+                {[50, 60, 70, 80, 85].map(val => (
+                  <text 
+                    key={val}
+                    x="365" 
+                    y={getY2Coord(val) + 3} 
+                    fill="#22c55e" 
+                    fontSize="8.5" 
+                    fontFamily="monospace"
+                    textAnchor="start"
+                    fontWeight="bold"
+                  >
+                    {val}%
+                  </text>
+                ))}
+
+                {/* Refuge/Technical note overlay on chart */}
+                <text 
+                  x={getXCoord(21) + 4} 
+                  y="30" 
+                  fill="#f87171" 
+                  fontSize="8" 
+                  fontWeight="bold"
+                  fontFamily="sans-serif"
+                >
+                  ⚠️ Điểm gãy QCVN 06 (&gt;80m)
+                </text>
+
+                {/* Current Active User Position Cursor (Dashed Yellow Tracker) */}
+                <line 
+                  x1={getXCoord(input.towerFloors)} 
+                  y1="20" 
+                  x2={input.towerFloors > 60 ? getXCoord(60) : (input.towerFloors < 10 ? getXCoord(10) : getXCoord(input.towerFloors))} 
+                  y2="200" 
+                  stroke="#facc15" 
+                  strokeWidth="1.5" 
+                  strokeDasharray="4,4" 
+                />
+                
+                {/* Active intersecting bullets */}
+                <circle 
+                  cx={input.towerFloors > 60 ? getXCoord(60) : (input.towerFloors < 10 ? getXCoord(10) : getXCoord(input.towerFloors))} 
+                  cy={getY1Coord(currentPoint.maxTowerDensity)} 
+                  r="5.5" 
+                  fill="#0ea5e9" 
+                  stroke="#ffffff" 
+                  strokeWidth="1.5" 
+                />
+                <circle 
+                  cx={input.towerFloors > 60 ? getXCoord(60) : (input.towerFloors < 10 ? getXCoord(10) : getXCoord(input.towerFloors))} 
+                  cy={getY2Coord(currentPoint.gfaEfficiency)} 
+                  r="5.5" 
+                  fill="#16a34a" 
+                  stroke="#ffffff" 
+                  strokeWidth="1.5" 
+                />
+              </svg>
+            </div>
+
+            {/* Micro Legenda Indicator */}
+            <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-2 text-[9px] rounded select-none shrink-0 mt-2 gap-2 text-slate-300">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2.5 h-1 bg-[#38bdf8] rounded inline-block" />
+                <span className="truncate">Trần mật độ tháp (%)</span>
+              </div>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2.5 h-1 bg-[#22c55e] rounded inline-block" />
+                <span className="truncate">Hiệu suất sàn NSA/GFA (%)</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-yellow-400 inline-block animate-pulse" />
+                <span className="font-bold text-yellow-300 whitespace-nowrap">Hiện tại: {input.towerFloors}T ({currentPoint.totalHeight.toFixed(0)}m)</span>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* DYNAMIC SELECTED FLOOR DETAIL BOX AT BOTTOM */}
         <div className="mt-4 bg-[#1e293b]/70 border border-slate-800 rounded p-3 select-none h-[128px] flex flex-col justify-between">
-          {hoveredFloorId ? (
+          {viewMode === 'trendline' ? (
+            <div className="space-y-1 w-full text-left">
+              <div className="flex justify-between items-center border-b border-slate-800/80 pb-1">
+                <span className="flex items-center gap-1.5 font-bold text-xs text-sky-400">
+                  <Layers className="w-3.5 h-3.5 text-indigo-450" />
+                  Hiệu quả Quy hoạch ở {input.towerFloors} Tầng Tháp
+                </span>
+                <span className="font-mono text-[9px] bg-indigo-500/20 text-sky-300 px-1.5 py-0.5 rounded border border-indigo-500/20 shrink-0">
+                  Phân tích FS
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10.5px] text-slate-300 mt-1">
+                <div>Trần mật độ tháp: <strong className="text-white font-mono text-sky-400">{currentPoint.maxTowerDensity.toFixed(1)}%</strong></div>
+                <div>Hiệu suất sàn thô: <strong className="text-white font-mono text-emerald-400">{currentPoint.gfaEfficiency.toFixed(1)}%</strong></div>
+                <div className="col-span-2 text-slate-450 border-t border-slate-800/30 pt-1 mt-0.5 leading-snug text-[9px] text-slate-400 whitespace-normal">
+                  {currentPoint.hasRefuge ? (
+                    <span className="text-rose-400">* Đã kích hoạt 1 Tầng Lánh nạn QCVN 06 (Cao &gt;80m &amp; &gt;20 Tầng) làm giảm nhẹ hiệu suất GFA thương phẩm (-1 tầng không doanh thu).</span>
+                  ) : (
+                    <span className="text-emerald-400 font-medium">* Chưa kích hoạt tầng lánh nạn do công trình &lt;80m cao trần. Tối ưu tối đa diện tích hiệu dụng thương phẩm.</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : hoveredFloorId ? (
             (() => {
               const selectedItem = floorsData.find(f => f.id === hoveredFloorId);
               if (!selectedItem) return null;
@@ -472,7 +877,13 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
                       {selectedItem.type === 'basement' && <Car className="w-3.5 h-3.5 text-zinc-400" />}
                       {selectedItem.type === 'podium' && <Building2 className="w-3.5 h-3.5 text-amber-400" />}
                       {selectedItem.type === 'refuge' && <Flame className="w-3.5 h-3.5 text-rose-400" />}
-                      {selectedItem.type === 'tower' && <Layers className="w-3.5 h-3.5 text-sky-400" />}
+                      {selectedItem.type === 'tower' && (
+                        (selectedItem as any).isCommercial ? (
+                          <Briefcase className="w-3.5 h-3.5 text-indigo-400" />
+                        ) : (
+                          <Layers className="w-3.5 h-3.5 text-sky-400" />
+                        )
+                      )}
                       {selectedItem.label}
                     </span>
                     <span className="font-mono text-[9px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded border border-slate-700 shrink-0">
@@ -483,7 +894,7 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
                   <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-slate-300">
                     <div>Mật độ XD: <strong className="text-white font-mono">{selectedItem.density.toFixed(1)}%</strong></div>
                     <div>Chiều cao: <strong className="text-white font-mono">{selectedItem.height.toFixed(1)}m</strong></div>
-                    <div className="col-span-2 text-sky-400 border-t border-slate-800/30 pt-0.5 mt-0.5 truncate text-[10.5px]">
+                    <div className={`col-span-2 border-t border-slate-800/30 pt-0.5 mt-0.5 truncate text-[10.5px] ${(selectedItem as any).isCommercial ? 'text-indigo-400' : 'text-sky-400'}`}>
                       GFA Sàn thô: <strong className="text-white font-mono">{Math.round(selectedItem.gfa).toLocaleString()} m²</strong>
                     </div>
                     {selectedItem.nsa > 0 && (
@@ -501,7 +912,7 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
           ) : (
             <div className="text-[10.5px] text-slate-400 leading-relaxed text-center flex flex-col items-center justify-center gap-1 h-full w-full py-1">
               <Info className="w-4 h-4 text-sky-400 shrink-0 animate-pulse" />
-              <span className="max-w-[210px] md:max-w-xs leading-normal">Di chuột hoặc chạm vào từng tầng ở mô hình để xem cụ thể m² GFA, diện tích thương phẩm NSA & Cao độ kỹ thuật.</span>
+              <span className="max-w-[210px] md:max-w-xs leading-normal">Di chuột hoặc chạm vào từng tầng ở mô hình để xem cụ thể m² GFA, diện tích thương phẩm NSA &amp; Cao độ kỹ thuật.</span>
             </div>
           )}
         </div>
@@ -509,7 +920,7 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
       </div>
 
       {/* COLUMN 2: FULL SPATIAL LEDGER PAGE (CHIA DIÊN TÍCH KHÔNG GIAN) */}
-      <div className="lg:col-span-7 bg-white rounded-lg border border-[#dee2e6] p-5 flex flex-col justify-between shadow-xs">
+      <div className="lg:col-span-8 bg-white rounded-lg border border-[#dee2e6] p-5 flex flex-col justify-between shadow-xs">
         
         {/* HEADER / LEDGER ACTION BAR */}
         <div className="space-y-3 border-b border-[#dee2e6] pb-4">
@@ -619,7 +1030,11 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
                   let colorClass = 'hover:bg-slate-50/70';
 
                   if (isHovered) {
-                    if (floor.type === 'tower') colorClass = 'bg-sky-50/80 font-bold';
+                    if (floor.type === 'tower') {
+                      colorClass = (floor as any).isCommercial 
+                        ? 'bg-indigo-50/80 font-bold' 
+                        : 'bg-sky-50/80 font-bold';
+                    }
                     else if (floor.type === 'podium') colorClass = 'bg-amber-50/80 font-bold';
                     else if (floor.type === 'basement') colorClass = 'bg-emerald-50/80 font-bold';
                     else if (floor.type === 'refuge') colorClass = 'bg-rose-50/80 font-bold';
@@ -637,7 +1052,13 @@ export default function InteractiveBuildingElevation({ input, result }: Interact
                     >
                       <td className="p-2 border-r border-[#dee2e6] font-bold text-[#1a1a1a]">
                         <span className="flex items-center gap-1">
-                          {floor.type === 'tower' && <span className="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0" />}
+                          {floor.type === 'tower' && (
+                            (floor as any).isCommercial ? (
+                              <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
+                            ) : (
+                              <span className="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0" />
+                            )
+                          )}
                           {floor.type === 'podium' && <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />}
                           {floor.type === 'basement' && <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 shrink-0" />}
                           {floor.type === 'refuge' && <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0 animate-pulse" />}

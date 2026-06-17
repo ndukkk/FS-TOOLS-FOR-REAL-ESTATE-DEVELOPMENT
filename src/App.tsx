@@ -22,7 +22,8 @@ import {
   Minimize2,
   Maximize2,
   Printer,
-  ShieldAlert
+  ShieldAlert,
+  Download
 } from 'lucide-react';
 import { FSInput, FSResult, BedroomRatio, LocalityType, ProjectType } from './types';
 import { calculateFS, generateMarkdownReport, TABLE_2_9, TABLE_2_10, findOptimalTowerFloors, checkConflicts } from './utils/qcvn';
@@ -38,12 +39,142 @@ import { exportToGoogleSheets } from './utils/sheets';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
 
+interface OriginalStyleInfo {
+  element: HTMLStyleElement | HTMLLinkElement;
+  type: 'style' | 'link';
+  originalValue: string;
+}
+
+const replaceOklchInStyleSheets = async (): Promise<() => void> => {
+  const originalStyles: OriginalStyleInfo[] = [];
+  const tempStyles: HTMLStyleElement[] = [];
+
+  const hslToRgb = (h: number, s: number, l: number) => {
+    h /= 360;
+    s /= 100;
+    l /= 100;
+    let r, g, b;
+    if (s === 0) {
+      r = g = b = l;
+    } else {
+      const hue2rgb = (p: number, q: number, t: number) => {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1/6) return p + (q - p) * 6 * t;
+        if (t < 1/2) return q;
+        if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+        return p;
+      };
+      const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+      const p = 2 * l - q;
+      r = hue2rgb(p, q, h + 1/3);
+      g = hue2rgb(p, q, h);
+      b = hue2rgb(p, q, h - 1/3);
+    }
+    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+  };
+
+  const replaceCssOklch = (cssText: string): string => {
+    return cssText.replace(/oklch\(([^)]+)\)/g, (match, p1) => {
+      try {
+        const parts = p1.trim().split(/\s*[\/\s]\s*/);
+        const l = parseFloat(parts[0]) || 0;
+        const c = parseFloat(parts[1]) || 0;
+        const h = parseFloat(parts[2]) || 0;
+        let alpha = 1;
+        if (parts.length >= 4) {
+          const aVal = parts[3];
+          if (aVal.startsWith('var(')) {
+            alpha = 1;
+          } else {
+            alpha = parseFloat(aVal) || 1;
+          }
+        }
+        const sat = Math.min(100, Math.max(0, (c / 0.4) * 100));
+        const light = Math.min(100, Math.max(0, l * 100));
+        const rgb = hslToRgb(h, sat, light);
+        
+        if (parts.length >= 4) {
+          return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+        } else {
+          return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+        }
+      } catch (e) {
+        return 'rgb(240, 240, 240)';
+      }
+    });
+  };
+
+  // Convert stylesheets
+  const styleElements = Array.from(document.querySelectorAll('style'));
+  for (const el of styleElements) {
+    if (el.innerHTML.includes('oklch')) {
+      originalStyles.push({
+        element: el,
+        type: 'style',
+        originalValue: el.innerHTML
+      });
+      el.innerHTML = replaceCssOklch(el.innerHTML);
+    }
+  }
+
+  const linkElements = Array.from(document.querySelectorAll('link[rel="stylesheet"]')) as HTMLLinkElement[];
+  for (const el of linkElements) {
+    if (el.href && (el.href.startsWith(window.location.origin) || !el.href.startsWith('http'))) {
+      try {
+        const response = await fetch(el.href);
+        const cssText = await response.text();
+        if (cssText.includes('oklch')) {
+          originalStyles.push({
+            element: el,
+            type: 'link',
+            originalValue: el.getAttribute('disabled') || 'false'
+          });
+          el.setAttribute('disabled', 'true');
+
+          const cleanCss = replaceCssOklch(cssText);
+          const tempStyle = document.createElement('style');
+          tempStyle.type = 'text/css';
+          tempStyle.innerHTML = cleanCss;
+          document.head.appendChild(tempStyle);
+          tempStyles.push(tempStyle);
+        }
+      } catch (err) {
+        console.warn("Could not fetch/translate link stylesheet:", el.href, err);
+      }
+    }
+  }
+
+  return () => {
+    originalStyles.forEach(item => {
+      if (item.type === 'style') {
+        item.element.innerHTML = item.originalValue;
+      } else if (item.type === 'link') {
+        if (item.originalValue === 'false') {
+          item.element.removeAttribute('disabled');
+        } else {
+          item.element.setAttribute('disabled', item.originalValue);
+        }
+      }
+    });
+
+    tempStyles.forEach(el => {
+      if (el.parentNode) {
+        el.parentNode.removeChild(el);
+      }
+    });
+  };
+};
+
 export default function App() {
   // Initialize state with first template
   const [input, setInput] = useState<FSInput>({ ...TEMPLATES[0].input });
   const [result, setResult] = useState<FSResult>(calculateFS(TEMPLATES[0].input));
   const [activeTab, setActiveTab] = useState<'kpi' | 'interpolation' | 'population' | 'parking' | 'fireSafety' | 'infrastructure' | 'designBrief'>('kpi');
   const [copied, setCopied] = useState<boolean>(false);
+  const [showColumnLimit, setShowColumnLimit] = useState<boolean>(true);
+  const [showColumnProposed, setShowColumnProposed] = useState<boolean>(true);
+  const [showColumnEvaluation, setShowColumnEvaluation] = useState<boolean>(true);
   const [showSavedNotification, setShowSavedNotification] = useState<boolean>(false);
   const [savedProjects, setSavedProjects] = useState<FSInput[]>([]);
 
@@ -91,8 +222,19 @@ export default function App() {
   // PDF Export state
   const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
   const [pdfProgress, setPdfProgress] = useState<string>("");
+  const [exportSections, setExportSections] = useState({
+    generalAndComparison: true,
+    visualCharts: true,
+    detailedReport: true
+  });
 
   const handleExportToPDF = async () => {
+    const noneSelected = !exportSections.generalAndComparison && !exportSections.visualCharts && !exportSections.detailedReport;
+    if (noneSelected) {
+      alert("Vui lòng chọn ít nhất một mục để xuất báo cáo / Please select at least one section to export!");
+      return;
+    }
+
     setIsExportingPDF(true);
     setPdfProgress("Đang chuẩn bị nội dung báo cáo / Preparing report contents...");
 
@@ -106,8 +248,12 @@ export default function App() {
     // Save original styling
     const originalStyle = element.getAttribute("style") || "";
     const originalClassName = element.className;
+    let restoreStyles: (() => void) | null = null;
 
     try {
+      // Step 0: Temporarily replace oklch declarations with standard colors to prevent html2canvas oklch crash
+      restoreStyles = await replaceOklchInStyleSheets();
+
       // Step 1: Temporarily show and position off-screen so layout/dimension are accurate
       element.style.display = "block";
       element.style.position = "fixed";
@@ -175,6 +321,9 @@ export default function App() {
       element.setAttribute("style", originalStyle);
       element.className = originalClassName;
     } finally {
+      if (restoreStyles) {
+        restoreStyles();
+      }
       setIsExportingPDF(false);
       setPdfProgress("");
     }
@@ -333,6 +482,10 @@ export default function App() {
     setInputB(prev => ({ ...prev, [field]: value }));
   };
 
+  const handleLandAreaChange = (val: number) => {
+    syncGlobalField('landArea', val);
+  };
+
   // Load saved projects list on startup
   useEffect(() => {
     const saved = localStorage.getItem('real_estate_fs_projects');
@@ -482,6 +635,48 @@ export default function App() {
         }))
       };
     });
+  };
+
+  const exportBedroomMixToCSV = () => {
+    const isSoc = input.locality === 'tphcm' && input.projectName.toLowerCase().includes('xh') || false;
+    
+    // Header
+    let csvContent = "\uFEFF"; // Add UTF-8 BOM for Excel visibility in Vietnamese
+    csvContent += "Cơ cấu phòng ngủ,Tỷ lệ phân bổ (%),Số lượng căn hộ ước tính (căn),Diện tích thông thủy trung bình (m2/căn),Chỉ tiêu số người quy đổi (người/căn),Tổng dân số ước tính (người)\n";
+    
+    input.bedroomMix.forEach(item => {
+      let popVal = 3.5;
+      const s = item.avgArea;
+      if (input.locality === 'tphcm') {
+        if (!isSoc) {
+          popVal = item.bedrooms === 1 ? (s <= 32 ? 1.0 : 2.0) : item.bedrooms === 2 ? (s <= 64 ? 2.0 : 3.0) : item.bedrooms === 3 ? (s <= 128 ? 4.0 : 5.0) : 6.0;
+        } else {
+          popVal = item.bedrooms === 1 ? (s <= 32 ? 1.0 : 1.5) : item.bedrooms === 2 ? (s < 55 ? 2.0 : s < 70 ? 2.5 : 3.0) : item.bedrooms === 3 ? (s <= 100 ? 3.5 : 4.0) : 4.5;
+        }
+      } else if (input.locality === 'dong_nai') {
+        popVal = item.bedrooms === 1 ? (s <= 45 ? 1.5 : 2.0) : item.bedrooms === 2 ? (s <= 70 ? 2.5 : s <= 100 ? 3.0 : s <= 125 ? 3.5 : 4.5) : item.bedrooms === 3 ? (s <= 100 ? 3.5 : s <= 125 ? 4.0 : 5.0) : (s <= 125 ? 4.5 : 5.5);
+      }
+      const uCount = Math.round(result.totalApartments * (item.ratio / 100));
+      const popTotal = Math.round(uCount * popVal);
+      
+      csvContent += `Căn ${item.bedrooms} PN,${item.ratio}%,${uCount},${item.avgArea},${popVal},${popTotal}\n`;
+    });
+    
+    // Add total row
+    const totalRatio = input.bedroomMix.reduce((sum, item) => sum + item.ratio, 0);
+    const totalCount = input.bedroomMix.reduce((sum, item) => sum + Math.round(result.totalApartments * (item.ratio / 100)), 0);
+    const totalPop = result.totalPopulation;
+    csvContent += `Tổng cộng,${totalRatio}%,${totalCount},—,—,${totalPop}\n`;
+
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `Cơ_cấu_phòng_ngủ_${input.projectName ? input.projectName.replace(/\s+/g, "_") : "Co_cau"}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
   const saveProjectToLocal = () => {
@@ -659,7 +854,11 @@ export default function App() {
  
       {/* MAIN CONTAINER */}
       {workspaceMode === 'compare' ? (
-        <ABTestingWorkspace onBackToSingle={() => setWorkspaceMode('single')} />
+        <ABTestingWorkspace 
+          onBackToSingle={() => setWorkspaceMode('single')} 
+          globalLandArea={input.landArea}
+          onGlobalLandAreaChange={handleLandAreaChange}
+        />
       ) : workspaceMode === 'reverse' ? (
         <GoalSeekWorkspace 
           onApplyPreset={(params) => {
@@ -696,6 +895,7 @@ export default function App() {
             setTimeout(() => setShowSavedNotification(false), 3500);
           }}
           initialLandArea={input.landArea}
+          onChangeLandArea={handleLandAreaChange}
           initialProjectType={input.projectType}
           initialLocality={input.locality}
           initialBasementDensity={input.basementDensity}
@@ -750,11 +950,12 @@ export default function App() {
                   <label className="text-[10px] uppercase font-bold text-slate-500 mb-1.5 tracking-wider">Diện tích đất (m²)</label>
                   <input 
                     type="number"
-                    min="500"
+                    min="50"
                     max="1000000"
+                    step="any"
                     className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-bold text-slate-800 font-mono focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100 focus:outline-none transition-all shadow-xs hover:border-slate-300"
                     value={input.landArea}
-                    onChange={(e) => handleInputChange('landArea', Math.max(1, parseInt(e.target.value) || 0))}
+                    onChange={(e) => handleLandAreaChange(Math.max(0.1, parseFloat(e.target.value) || 0))}
                   />
                 </div>
 
@@ -953,6 +1154,55 @@ export default function App() {
                 </p>
               )}
 
+              {/* PHÂN BỔ THƯƠNG MẠI & Ở TRONG KHỐI THÁP */}
+              <div className="border-t border-dashed border-slate-200/85 pt-3 space-y-2.5">
+                <span className="text-[10px] uppercase font-bold text-slate-500 mb-1 tracking-wider block">Phân tách công năng khối tháp</span>
+                
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex flex-col text-left">
+                    <span className="text-[9px] text-slate-500 font-bold uppercase mb-1">TMDV Tháp (Tầng)</span>
+                    <input 
+                      type="number"
+                      min="0" max={input.towerFloors}
+                      className="bg-white border border-slate-200 hover:border-slate-300 rounded-lg px-2 py-1.5 text-xs font-bold font-mono text-slate-800 focus:border-sky-500 focus:ring-2 focus:ring-sky-100 focus:outline-none transition-all shadow-xs"
+                      value={input.towerCommercialFloors || 0}
+                      onChange={(e) => handleInputChange('towerCommercialFloors', Math.min(input.towerFloors, Math.max(0, parseInt(e.target.value) || 0)))}
+                    />
+                  </div>
+                  <div className="flex flex-col text-left justify-end">
+                    <span className="text-[9px] text-slate-500 font-bold uppercase mb-1">Căn hộ ở thực tế</span>
+                    <div className="bg-slate-100 border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-bold font-mono text-slate-650 shadow-xxs">
+                      {result.towerResidentialFloorsActual !== undefined 
+                        ? result.towerResidentialFloorsActual 
+                        : Math.max(0, input.towerFloors - (input.towerCommercialFloors || 0))} tầng
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between bg-indigo-50/50 p-2.5 rounded-lg border border-indigo-100 shadow-xxs">
+                  <div className="flex flex-col text-left max-w-[195px]">
+                    <span className="text-[10px] font-bold text-indigo-950">Tối ưu GFA tháp theo quy hoạch</span>
+                    <span className="text-[8.5px] text-slate-450 mt-0.5 leading-snug">
+                      Đẩy GFA dư thừa sang TMDV nếu số dân tháp đạt trần quy hoạch ({input.maxPopulationCap} người).
+                    </span>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer select-none">
+                    <input 
+                      type="checkbox" 
+                      className="sr-only peer cursor-pointer" 
+                      checked={!!input.autoOptimizeGFAForPopulationCap}
+                      onChange={(e) => handleInputChange('autoOptimizeGFAForPopulationCap', e.target.checked)}
+                    />
+                    <div className="w-8 h-4.5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-350 after:border after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+                {result.autoOptimizeApplied && (
+                  <p className="text-[9.5px] text-indigo-700 font-bold bg-indigo-50/70 p-2 border border-indigo-200 leading-snug rounded-lg">
+                    ✨ Tự động chuyển căn hộ thặng dư thành tầng TMDV ({result.towerCommercialFloorsActual} tầng TM / {result.towerResidentialFloorsActual} tầng Ở) để giữ vững dân số cho phép.
+                  </p>
+                )}
+              </div>
+
               {/* CHI TỶ LỆ DIỆN TÍCH SÀN ĐIỂN HÌNH TỪNG TẦNG */}
               <div className="border-t border-slate-200/80 pt-3 flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">
@@ -1112,12 +1362,22 @@ export default function App() {
                   <span>Cơ cấu chi tiết</span>
                 </label>
                 {input.useDetailedMix && (
-                  <button 
-                    onClick={autoBalanceRatios}
-                    className="text-[9.5px] text-indigo-700 font-extrabold hover:bg-slate-100 hover:text-indigo-800 px-2 py-1 bg-white border border-slate-200/80 rounded-md shadow-xxs transition-colors"
-                  >
-                    TỰ CÂN ĐỐI 100%
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button 
+                      onClick={autoBalanceRatios}
+                      className="text-[9.5px] text-indigo-700 font-extrabold hover:bg-slate-100 hover:text-indigo-800 px-2 py-1 bg-white border border-slate-200/80 rounded-md shadow-xxs transition-colors uppercase"
+                    >
+                      TỰ CÂN ĐỐI 100%
+                    </button>
+                    <button 
+                      onClick={exportBedroomMixToCSV}
+                      className="text-[9.5px] text-emerald-700 font-extrabold hover:bg-emerald-50 hover:text-emerald-800 px-2 py-1 bg-white border border-emerald-200/85 rounded-md shadow-xxs transition-colors flex items-center gap-1 uppercase"
+                      title="Xuất bảng cơ cấu chi tiết sang định dạng file CSV"
+                    >
+                      <Download className="w-3 h-3 text-emerald-600" />
+                      XUẤT CSV
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -1218,6 +1478,43 @@ export default function App() {
               </div>
             </div>
           </div> {/* Close Section 4 Card background wrapper */}
+
+          {/* SECTION 5: REPORT COLUMN VISIBILITY CONTROLS */}
+          <div className="space-y-4 bg-slate-50/50 p-4 border border-slate-200 rounded-xl shadow-xs">
+            <h3 className="text-[11px] font-bold text-slate-700 uppercase tracking-widest flex items-center gap-1.5 border-b border-slate-200 pb-1.5 font-display">
+              <span className="w-2 h-4 bg-[#0056b3] block rounded-sm"></span>
+              <span>Tùy chỉnh báo cáo</span>
+            </h3>
+            <div className="flex flex-col gap-2.5 text-[11px] font-semibold text-slate-703">
+              <label className="flex items-center gap-2 cursor-pointer hover:text-[#0056b3] select-none transition-colors">
+                <input 
+                  type="checkbox" 
+                  checked={showColumnLimit} 
+                  onChange={(e) => setShowColumnLimit(e.target.checked)}
+                  className="rounded border-slate-350 text-[#0056b3] focus:ring-sky-500 w-4 h-4 cursor-pointer"
+                />
+                <span>Cột: Hạn mức QCVN</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer hover:text-[#0056b3] select-none transition-colors">
+                <input 
+                  type="checkbox" 
+                  checked={showColumnProposed} 
+                  onChange={(e) => setShowColumnProposed(e.target.checked)}
+                  className="rounded border-slate-350 text-[#0056b3] focus:ring-sky-500 w-4 h-4 cursor-pointer"
+                />
+                <span>Cột: Đề xuất TK</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer hover:text-[#0056b3] select-none transition-colors">
+                <input 
+                  type="checkbox" 
+                  checked={showColumnEvaluation} 
+                  onChange={(e) => setShowColumnEvaluation(e.target.checked)}
+                  className="rounded border-slate-350 text-[#0056b3] focus:ring-sky-500 w-4 h-4 cursor-pointer"
+                />
+                <span>Cột: Đánh giá</span>
+              </label>
+            </div>
+          </div>
 
           <div className="pt-3">
             <button 
@@ -1497,6 +1794,8 @@ export default function App() {
                 };
                 const setbackLimit = getRequiredSetback(totalHeight);
 
+                const groupColSpan = 2 + (showColumnLimit ? 1 : 0) + (showColumnProposed ? 1 : 0) + (showColumnEvaluation ? 1 : 0);
+
                 return (
                   <div className="space-y-4 text-xs">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-200 pb-3 gap-2">
@@ -1512,6 +1811,43 @@ export default function App() {
                       </span>
                     </div>
 
+                    {/* MINI CONTROL PANEL FOR COLUMN VISIBILITY TOGGLE */}
+                    <div className="flex flex-wrap items-center gap-4 bg-slate-50 border border-slate-200 p-3 rounded-xl text-slate-700 no-print shadow-xxs">
+                      <span className="text-[11px] font-black text-slate-800 flex items-center gap-1.5 uppercase tracking-wider mr-1">
+                        <span className="w-1.5 h-3 bg-[#0056b3] rounded-xs inline-block"></span>
+                        🎛️ Bộ lọc hiển thị cột:
+                      </span>
+                      <div className="flex flex-wrap gap-4 text-[11px] font-bold">
+                        <label className="flex items-center gap-2 cursor-pointer hover:text-[#0056b3] select-none transition-colors">
+                          <input 
+                            type="checkbox" 
+                            checked={showColumnLimit} 
+                            onChange={(e) => setShowColumnLimit(e.target.checked)}
+                            className="rounded border-slate-350 text-[#0056b3] focus:ring-sky-500 w-4 h-4 cursor-pointer"
+                          />
+                          <span>Hạn mức QCVN</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer hover:text-[#0056b3] select-none transition-colors">
+                          <input 
+                            type="checkbox" 
+                            checked={showColumnProposed} 
+                            onChange={(e) => setShowColumnProposed(e.target.checked)}
+                            className="rounded border-slate-350 text-[#0056b3] focus:ring-sky-500 w-4 h-4 cursor-pointer"
+                          />
+                          <span>Đề xuất TK</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer hover:text-[#0056b3] select-none transition-colors">
+                          <input 
+                            type="checkbox" 
+                            checked={showColumnEvaluation} 
+                            onChange={(e) => setShowColumnEvaluation(e.target.checked)}
+                            className="rounded border-slate-350 text-[#0056b3] focus:ring-sky-500 w-4 h-4 cursor-pointer"
+                          />
+                          <span>Đánh giá</span>
+                        </label>
+                      </div>
+                    </div>
+
                     <div className="overflow-x-auto border border-slate-200 rounded-xl shadow-inner bg-slate-50/20">
                       <table className="w-full text-left border-collapse text-slate-700 text-[11.5px] leading-relaxed">
                         <thead>
@@ -1519,9 +1855,9 @@ export default function App() {
                             <th className="py-3 px-3 text-center border-r border-slate-800 w-[55px]">STT<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">NO.</span></th>
                             <th className="py-3 px-4 border-r border-slate-800 min-w-[280px]">MÔ TẢ CHỈ TIÊU / PLANNING METRICS DESCRIPTION<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">SPECIFICATION</span></th>
                             <th className="py-3 px-4 border-r border-slate-800 text-center w-[90px]">ĐƠN VỊ<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">UNIT</span></th>
-                            <th className="py-3 px-4 border-r border-slate-800 text-right min-w-[130px]">HẠN MỨC / TARGET LIMIT<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">QCVN REGULATION</span></th>
-                            <th className="py-3 px-4 border-r border-slate-800 text-right text-sky-200 font-extrabold min-w-[145px]">ĐỀ XUẤT / PROPOSED VALUE<br/><span className="text-[8.5px] text-slate-300 not-italic font-mono leading-none">DESIGN PLAN</span></th>
-                            <th className="py-3 px-4 text-center w-[120px]">ĐÁNH GIÁ / EVALUATION<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">STATUS</span></th>
+                            {showColumnLimit && <th className="py-3 px-4 border-r border-slate-800 text-right min-w-[130px]">HẠN MỨC / TARGET LIMIT<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">QCVN REGULATION</span></th>}
+                            {showColumnProposed && <th className="py-3 px-4 border-r border-slate-800 text-right text-sky-200 font-extrabold min-w-[145px]">ĐỀ XUẤT / PROPOSED VALUE<br/><span className="text-[8.5px] text-slate-300 not-italic font-mono leading-none">DESIGN PLAN</span></th>}
+                            {showColumnEvaluation && <th className="py-3 px-4 text-center w-[120px]">ĐÁNH GIÁ / EVALUATION<br/><span className="text-[8.5px] text-slate-400 not-italic font-mono leading-none">STATUS</span></th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-250 divide-slate-200 bg-white">
@@ -1533,11 +1869,13 @@ export default function App() {
                               DIỆN TÍCH ĐẤT / LAND PLOT AREA
                             </td>
                             <td className="py-2.5 px-4 font-mono font-bold text-slate-500 text-center border-r border-slate-200">m²</td>
-                            <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500 font-medium font-mono">Giới hạn 1/500</td>
-                            <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-950 border-r border-slate-200">{input.landArea.toLocaleString()}</td>
-                            <td className="py-2.5 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9.5px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP LỆ / PASSED</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500 font-medium font-mono">Giới hạn 1/500</td>}
+                            {showColumnProposed && <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-950 border-r border-slate-200">{input.landArea.toLocaleString()}</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2.5 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9.5px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP LỆ / PASSED</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 2. LAND USE */}
@@ -1547,19 +1885,23 @@ export default function App() {
                               CHỨC NĂNG SỬ DỤNG / BUILDING FUNCTION
                             </td>
                             <td className="py-2.5 px-4 font-bold text-slate-400 text-center border-r border-slate-200">—</td>
-                            <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500 font-medium">Theo sổ đỏ chủ quyền</td>
-                            <td className="py-2.5 px-4 text-right font-bold text-slate-900 border-r border-slate-200">
-                              {input.projectType === 'chung_cu' ? "Căn hộ ở / Apartment" : "Hỗn hợp / Mixed-Use"}
-                            </td>
-                            <td className="py-2.5 px-4 text-center">
-                              <span className="text-indigo-700 bg-indigo-50 text-[9.5px] font-black px-2 py-0.5 border border-indigo-200/60 rounded-md uppercase">HỢP QUY / LAWFUL</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500 font-medium">Theo sổ đỏ chủ quyền</td>}
+                            {showColumnProposed && (
+                              <td className="py-2.5 px-4 text-right font-bold text-slate-900 border-r border-slate-200">
+                                {input.projectType === 'chung_cu' ? "Căn hộ ở / Apartment" : "Hỗn hợp / Mixed-Use"}
+                              </td>
+                            )}
+                            {showColumnEvaluation && (
+                              <td className="py-2.5 px-4 text-center">
+                                <span className="text-indigo-700 bg-indigo-50 text-[9.5px] font-black px-2 py-0.5 border border-indigo-200/60 rounded-md uppercase">HỢP QUY / LAWFUL</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 3. SITE COVERAGE RATIO */}
                           <tr className="bg-slate-50/50 font-bold">
                             <td className="py-2.5 px-3 font-extrabold text-slate-800 text-center border-r border-slate-200 bg-slate-100/30">3</td>
-                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={5}>
+                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={groupColSpan}>
                               MẬT ĐỘ XÂY DỰNG / BUILDING COVERAGE RATIO
                             </td>
                           </tr>
@@ -1569,15 +1911,17 @@ export default function App() {
                               Mật độ khối đế / Podium Coverage
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">%</td>
-                            <td className="py-2 px-4 text-right font-mono font-bold text-slate-650 border-r border-slate-200 text-slate-600">{result.maxPodiumDensityLimit}%</td>
-                            <td className={`py-2 px-4 text-right font-mono font-black border-r border-slate-200 ${podiumDensityExceeds ? 'text-red-600' : 'text-emerald-700'}`}>{input.podiumDensityProposed}%</td>
-                            <td className="py-2 px-4 text-center">
-                              {podiumDensityExceeds ? (
-                                <span className="text-red-700 bg-red-50 text-[9px] font-black px-2 py-0.5 border border-red-200 rounded-md uppercase">VƯỢT / EXCEED {input.podiumDensityProposed - result.maxPodiumDensityLimit}%</span>
-                              ) : (
-                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐẠT CHUẨN / PASSED</span>
-                              )}
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono font-bold text-slate-650 border-r border-slate-200 text-slate-600">{result.maxPodiumDensityLimit}%</td>}
+                            {showColumnProposed && <td className={`py-2 px-4 text-right font-mono font-black border-r border-slate-200 ${podiumDensityExceeds ? 'text-red-600' : 'text-emerald-700'}`}>{input.podiumDensityProposed}%</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                {podiumDensityExceeds ? (
+                                  <span className="text-red-700 bg-red-50 text-[9px] font-black px-2 py-0.5 border border-red-200 rounded-md uppercase">VƯỢT / EXCEED {input.podiumDensityProposed - result.maxPodiumDensityLimit}%</span>
+                                ) : (
+                                  <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐẠT CHUẨN / PASSED</span>
+                                )}
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">3.2</td>
@@ -1585,15 +1929,17 @@ export default function App() {
                               Mật độ khối tháp / Tower Coverage
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">%</td>
-                            <td className="py-2 px-4 text-right font-mono font-bold text-slate-650 border-r border-slate-200 text-slate-600">{result.interpolatedMaxDensity}%</td>
-                            <td className={`py-2 px-4 text-right font-mono font-black border-r border-slate-200 ${towerDensityExceeds ? 'text-red-600' : 'text-emerald-700'}`}>{input.towerDensityProposed}%</td>
-                            <td className="py-2 px-4 text-center">
-                              {towerDensityExceeds ? (
-                                <span className="text-red-700 bg-red-50 text-[9px] font-black px-2 py-0.5 border border-red-200 rounded-md uppercase">VƯỢT / EXCEED {input.towerDensityProposed - result.interpolatedMaxDensity}%</span>
-                              ) : (
-                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐẠT CHUẨN / PASSED</span>
-                              )}
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono font-bold text-slate-650 border-r border-slate-200 text-slate-600">{result.interpolatedMaxDensity}%</td>}
+                            {showColumnProposed && <td className={`py-2 px-4 text-right font-mono font-black border-r border-slate-200 ${towerDensityExceeds ? 'text-red-600' : 'text-emerald-700'}`}>{input.towerDensityProposed}%</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                {towerDensityExceeds ? (
+                                  <span className="text-red-700 bg-red-50 text-[9px] font-black px-2 py-0.5 border border-red-200 rounded-md uppercase">VƯỢT / EXCEED {input.towerDensityProposed - result.interpolatedMaxDensity}%</span>
+                                ) : (
+                                  <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐẠT CHUẨN / PASSED</span>
+                                )}
+                              </td>
+                            )}
                           </tr>
 
                           {/* 4. BUILDING HEIGHT */}
@@ -1603,17 +1949,19 @@ export default function App() {
                               CHIỀU CAO CÔNG TRÌNH / BUILDING HEIGHT
                             </td>
                             <td className="py-2.5 px-4 font-mono font-bold text-slate-500 text-center border-r border-slate-200">m</td>
-                            <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500 font-mono">Lộ giới khống chế</td>
-                            <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-900 border-r border-slate-200">{totalHeight.toFixed(1)}</td>
-                            <td className="py-2.5 px-4 text-center">
-                              <span className="text-slate-700 bg-slate-100 text-[9.5px] font-black px-2 py-0.5 border border-slate-200 rounded-md uppercase font-mono">H = {totalHeight.toFixed(0)}m</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500 font-mono">Lộ giới khống chế</td>}
+                            {showColumnProposed && <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-900 border-r border-slate-200">{totalHeight.toFixed(1)}</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2.5 px-4 text-center">
+                                <span className="text-slate-700 bg-slate-100 text-[9.5px] font-black px-2 py-0.5 border border-slate-200 rounded-md uppercase font-mono">H = {totalHeight.toFixed(0)}m</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 5. BUILDING LEVEL */}
                           <tr className="bg-slate-50/50 font-bold">
                             <td className="py-2.5 px-3 font-extrabold text-slate-800 text-center border-r border-slate-200 bg-slate-100/30">5</td>
-                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={5}>
+                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={groupColSpan}>
                               SỐ TẦNG CÔNG TRÌNH / BUILDING FLOORS
                             </td>
                           </tr>
@@ -1623,13 +1971,17 @@ export default function App() {
                               Số tầng nổi / Above Ground Floors
                             </td>
                             <td className="py-2.5 px-4 font-bold text-slate-500 text-center border-r border-slate-200">Tầng / Flr</td>
-                            <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500">Phù hợp PCCC</td>
-                            <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-950 border-r border-slate-200">
-                              {totalAboveFloors} <span className="text-[9.5px] text-slate-500 font-medium">({input.podiumFloors} đế + {input.towerFloors} tháp)</span>
-                            </td>
-                            <td className="py-2.5 px-4 text-center">
-                              <span className="text-emerald-705 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP QUY / COMPLIANT</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500">Phù hợp PCCC</td>}
+                            {showColumnProposed && (
+                              <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-950 border-r border-slate-200">
+                                {totalAboveFloors} <span className="text-[9.5px] text-slate-500 font-medium">({input.podiumFloors} đế + {input.towerFloors} tháp)</span>
+                              </td>
+                            )}
+                            {showColumnEvaluation && (
+                              <td className="py-2.5 px-4 text-center">
+                                <span className="text-emerald-705 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP QUY / COMPLIANT</span>
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2.5 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">5.2</td>
@@ -1637,13 +1989,17 @@ export default function App() {
                               Số tầng hầm / Basement Floors
                             </td>
                             <td className="py-2.5 px-4 font-bold text-slate-500 text-center border-r border-slate-200">Hầm / Bsm</td>
-                            <td className="py-2.5 px-4 text-right font-mono font-bold text-slate-500 border-r border-slate-200">Tối thiểu {result.requiredBasementFloors}</td>
-                            <td className="py-2.5 px-4 text-right font-extrabold font-mono text-indigo-700 border-r border-slate-200">
-                              {result.recommendedBasementFloors} <span className="text-[10px] text-slate-500 font-medium">({result.recommendedBasementFloors} hầm / Bsm)</span>
-                            </td>
-                            <td className="py-2.5 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐỦ ĐỖ XE / VALID</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2.5 px-4 text-right font-mono font-bold text-slate-500 border-r border-slate-200">Tối thiểu {result.requiredBasementFloors}</td>}
+                            {showColumnProposed && (
+                              <td className="py-2.5 px-4 text-right font-extrabold font-mono text-indigo-700 border-r border-slate-200">
+                                {result.recommendedBasementFloors} <span className="text-[10px] text-slate-500 font-medium">({result.recommendedBasementFloors} hầm / Bsm)</span>
+                              </td>
+                            )}
+                            {showColumnEvaluation && (
+                              <td className="py-2.5 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐỦ ĐỖ XE / VALID</span>
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors bg-amber-50/10">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">6.1</td>
@@ -1651,15 +2007,17 @@ export default function App() {
                               Tổng hệ số sử dụng đất / Total FAR
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">lần / x</td>
-                            <td className="py-2 px-4 text-right font-mono border-r border-slate-200 text-slate-500">Tối đa 13.0 lần</td>
-                            <td className="py-2 px-4 text-right font-mono font-black text-slate-900 border-r border-slate-200">{totalFAR.toFixed(2)} lần / x</td>
-                            <td className="py-2 px-4 text-center">
-                              {totalFAR <= 13.0 ? (
-                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase font-sans">ĐẠT / PASSED</span>
-                              ) : (
-                                <span className="text-red-700 bg-red-50 text-[9px] font-black px-2 py-0.5 border border-red-200 rounded-md uppercase font-sans">VƯỢT / EXCEEDED</span>
-                              )}
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono border-r border-slate-200 text-slate-500">Tối đa 13.0 lần</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono font-black text-slate-900 border-r border-slate-200">{totalFAR.toFixed(2)} lần / x</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                {totalFAR <= 13.0 ? (
+                                  <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase font-sans">ĐẠT / PASSED</span>
+                                ) : (
+                                  <span className="text-red-700 bg-red-50 text-[9px] font-black px-2 py-0.5 border border-red-200 rounded-md uppercase font-sans">VƯỢT / EXCEEDED</span>
+                                )}
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">6.2</td>
@@ -1667,9 +2025,9 @@ export default function App() {
                               Hệ số sử dụng đất Thương mại / Commercial FAR
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">lần / x</td>
-                            <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-555 font-mono">—</td>
-                            <td className="py-2 px-4 text-right font-mono text-slate-850 border-r border-slate-200">{commercialFAR.toFixed(2)} lần / x</td>
-                            <td className="py-2 px-4 text-center text-slate-400">—</td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-555 font-mono">—</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono text-slate-850 border-r border-slate-200">{commercialFAR.toFixed(2)} lần / x</td>}
+                            {showColumnEvaluation && <td className="py-2 px-4 text-center text-slate-400">—</td>}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">6.3</td>
@@ -1677,15 +2035,15 @@ export default function App() {
                               Hệ số sử dụng đất Ở / Residential FAR
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">lần / x</td>
-                            <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-555 font-mono">—</td>
-                            <td className="py-2 px-4 text-right font-mono text-slate-850 border-r border-slate-200">{residentialFAR.toFixed(2)} lần / x</td>
-                            <td className="py-2 px-4 text-center text-slate-400">—</td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-555 font-mono">—</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono text-slate-850 border-r border-slate-200">{residentialFAR.toFixed(2)} lần / x</td>}
+                            {showColumnEvaluation && <td className="py-2 px-4 text-center text-slate-400">—</td>}
                           </tr>
 
                           {/* 7. BUILDING SETBACK */}
                           <tr className="bg-slate-50/50 font-bold">
                             <td className="py-2.5 px-3 font-extrabold text-slate-800 text-center border-r border-slate-200 bg-slate-100/30">7</td>
-                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={5}>
+                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={groupColSpan}>
                               KHOẢNG LÙI XÂY DỰNG / BUILDING SETBACK
                             </td>
                           </tr>
@@ -1695,11 +2053,13 @@ export default function App() {
                               Lùi so với ranh lộ giới đường / From front boundary line
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">m</td>
-                            <td className="py-2 px-4 text-right font-mono font-bold text-slate-600 border-r border-slate-200">{setbackLimit}</td>
-                            <td className="py-2 px-4 text-right font-bold text-indigo-700 border-r border-slate-200">Đạt ≥ 6.0m (Quy hoạch)</td>
-                            <td className="py-2 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase font-sans">HỢP QUY / VALID</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono font-bold text-slate-600 border-r border-slate-200">{setbackLimit}</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-bold text-indigo-700 border-r border-slate-200">Đạt ≥ 6.0m (Quy hoạch)</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase font-sans">HỢP QUY / VALID</span>
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">7.2</td>
@@ -1707,11 +2067,13 @@ export default function App() {
                               Lùi so với các ranh đất bên / From side boundary lines
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">m</td>
-                            <td className="py-2 px-4 text-right text-slate-500 border-r border-slate-200">≥ 6.0m (QCVN Ngăn lửa)</td>
-                            <td className="py-2 px-4 text-right font-bold text-indigo-700 border-r border-slate-200">Đạt ≥ 6.0m (Pháp lý)</td>
-                            <td className="py-2 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">ĐẠT CHUẨN / PASSED</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right text-slate-500 border-r border-slate-200">≥ 6.0m (QCVN Ngăn lửa)</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-bold text-indigo-700 border-r border-slate-200">Đạt ≥ 6.0m (Pháp lý)</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase font-sans">ĐẠT CHUẨN / PASSED</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 8. FOOTPRINT AREA */}
@@ -1737,11 +2099,13 @@ export default function App() {
                               Tầng điển hình Khối đế / Typical Podium Floor
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">m²</td>
-                            <td className="py-2 px-4 text-right font-mono font-bold border-r border-slate-200 text-slate-500">{(input.landArea * (result.maxPodiumDensityLimit / 100)).toLocaleString()} m²</td>
-                            <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-slate-200">{Math.round(groundFootprint).toLocaleString()} m²</td>
-                            <td className="py-2 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP LỆ / PASSED</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono font-bold border-r border-slate-200 text-slate-500">{(input.landArea * (result.maxPodiumDensityLimit / 100)).toLocaleString()} m²</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-slate-200">{Math.round(groundFootprint).toLocaleString()} m²</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP LỆ / PASSED</span>
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">8.3</td>
@@ -1749,17 +2113,19 @@ export default function App() {
                               Tầng điển hình Khối tháp / Typical Tower Floor
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">m²</td>
-                            <td className="py-2 px-4 text-right font-mono font-bold border-r border-slate-200 text-slate-500">{(input.landArea * (result.interpolatedMaxDensity / 100)).toLocaleString()} m²</td>
-                            <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-slate-200">{Math.round(towerFootprint).toLocaleString()} m²</td>
-                            <td className="py-2 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP LỆ / PASSED</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono font-bold border-r border-slate-200 text-slate-500">{(input.landArea * (result.interpolatedMaxDensity / 100)).toLocaleString()} m²</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-slate-200">{Math.round(towerFootprint).toLocaleString()} m²</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP LỆ / PASSED</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 9. GROSS FLOOR AREA (GFA) */}
                           <tr className="bg-slate-50/50 font-bold">
                             <td className="py-2.5 px-3 font-extrabold text-slate-800 text-center border-r border-slate-200 bg-slate-100/30">9</td>
-                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={5}>
+                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={groupColSpan}>
                               DIỆN TÍCH SÀN XÂY DỰNG GFA / GROSS FLOOR AREA (GFA)
                             </td>
                           </tr>
@@ -1770,24 +2136,28 @@ export default function App() {
                               <span className="block text-slate-450 font-mono text-[8.5px] italic leading-relaxed mt-0.5">(Không gồm hầm, lánh nạn, kỹ thuật / Excludes basement, refuge, technical floors)</span>
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">m²</td>
-                            <td className="py-2 px-4 text-right font-mono border-r border-slate-200 text-slate-555">S_Đất x FAR tối đa</td>
-                            <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-emerald-300 bg-emerald-50/20">{Math.round(result.totalGFA).toLocaleString()} m²</td>
-                            <td className="py-2 px-4 text-center">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9.5px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP QUY / PASSED</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right font-mono border-r border-slate-200 text-slate-555">S_Đất x FAR tối đa</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-emerald-300 bg-emerald-50/20">{Math.round(result.totalGFA).toLocaleString()} m²</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9.5px] font-black px-2 py-0.5 border border-emerald-200/60 rounded-md uppercase">HỢP QUY / PASSED</span>
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">9.2</td>
                             <td className="py-2 px-4 pl-8 text-slate-700 border-r border-slate-200">
                               Diện tích sàn tầng hầm / Basement GFA
-                              <span className="block text-slate-450 font-mono text-[8.5px] italic leading-none uppercase mt-0.5">(Bãi đỗ xe và khu kỹ thuật móng / Parking & technical spaces)</span>
+                              <span className="block text-slate-455 font-mono text-[8.5px] italic leading-none uppercase mt-0.5">(Bãi đỗ xe và khu kỹ thuật móng / Parking & technical spaces)</span>
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">m²</td>
-                            <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-500">Đủ bãi xe QCVN 04</td>
-                            <td className="py-2 px-4 text-right font-mono font-bold text-slate-900 border-r border-slate-200">{Math.round(result.totalParkingAreaBasement).toLocaleString()} m²</td>
-                            <td className="py-2 px-4 text-center text-slate-400">
-                              <span className="text-emerald-700 bg-emerald-50 text-[9px] font-bold px-1.5 py-0.5 rounded border border-emerald-100 uppercase">{result.recommendedBasementFloors} hầm / Bsm</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-500">Đủ bãi xe QCVN 04</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono font-bold text-slate-900 border-r border-slate-200">{Math.round(result.totalParkingAreaBasement).toLocaleString()} m²</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center text-slate-400">
+                                <span className="text-emerald-700 bg-emerald-50 text-[9px] font-bold px-1.5 py-0.5 rounded border border-emerald-100 uppercase">{result.recommendedBasementFloors} hầm / Bsm</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 10. UNIT QUANTITY */}
@@ -1797,19 +2167,23 @@ export default function App() {
                               TỔNG SỐ CĂN HỘ / TOTAL APARTMENTS
                             </td>
                             <td className="py-2.5 px-4 font-mono font-bold text-slate-500 text-center border-r border-slate-200">Căn / Unit</td>
-                            <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500">Dựa theo cơ cấu</td>
-                            <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-950 border-r border-slate-200">
-                              {result.totalApartments} <span className="text-[9.5px] text-slate-500 font-medium">căn / units (TB {input.avgApartmentArea}m²)</span>
-                            </td>
-                            <td className="py-2.5 px-4 text-center font-sans">
-                              <span className="text-indigo-700 bg-indigo-50 text-[9.5px] font-black px-2 py-0.5 border border-indigo-200/60 rounded-md uppercase">HỢP QUY / VALID</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2.5 px-4 text-right border-r border-slate-200 text-slate-500">Dựa theo cơ cấu</td>}
+                            {showColumnProposed && (
+                              <td className="py-2.5 px-4 text-right font-extrabold font-mono text-slate-950 border-r border-slate-200">
+                                {result.totalApartments} <span className="text-[9.5px] text-slate-500 font-medium">căn / units (TB {input.avgApartmentArea}m²)</span>
+                              </td>
+                            )}
+                            {showColumnEvaluation && (
+                              <td className="py-2.5 px-4 text-center font-sans">
+                                <span className="text-indigo-700 bg-indigo-50 text-[9.5px] font-black px-2 py-0.5 border border-indigo-200/60 rounded-md uppercase">HỢP QUY / VALID</span>
+                              </td>
+                            )}
                           </tr>
 
                           {/* 11. POPULATION */}
                           <tr className="bg-slate-50/50 font-bold">
                             <td className="py-2.5 px-3 font-extrabold text-slate-800 text-center border-r border-slate-200 bg-slate-100/30">11</td>
-                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={5}>
+                            <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200" colSpan={groupColSpan}>
                               DÂN SỐ DỰ ÁN QUY ĐỔI / PROJECTED POPULATION
                             </td>
                           </tr>
@@ -1819,11 +2193,13 @@ export default function App() {
                               Dân cư phân khu căn hộ ở / Apartment Population
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">Người / Pax</td>
-                            <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-500">Chuẩn dân cư QCVN 04</td>
-                            <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-emerald-300 bg-emerald-50/10">{result.totalPopulation.toLocaleString()} người / pax</td>
-                            <td className="py-2 px-4 text-center">
-                              <span className="text-cyan-700 bg-cyan-50 text-[9.5px] font-black px-2 py-0.5 border border-cyan-200/60 rounded-md uppercase">HỢP QUY / VALID</span>
-                            </td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-500">Chuẩn dân cư QCVN 04</td>}
+                            {showColumnProposed && <td className="py-2 px-4 text-right font-mono font-black text-slate-950 border-r border-emerald-300 bg-emerald-50/10">{result.totalPopulation.toLocaleString()} người / pax</td>}
+                            {showColumnEvaluation && (
+                              <td className="py-2 px-4 text-center">
+                                <span className="text-cyan-700 bg-cyan-50 text-[9.5px] font-black px-2 py-0.5 border border-cyan-200/60 rounded-md uppercase">HỢP QUY / VALID</span>
+                              </td>
+                            )}
                           </tr>
                           <tr className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-2 px-3 font-medium text-slate-500 text-center border-r border-slate-200 bg-slate-50/30">11.2</td>
@@ -1831,11 +2207,13 @@ export default function App() {
                               Dân cư phân khu thương mại / Commercial Population
                             </td>
                             <td className="py-2 px-4 font-mono text-slate-400 text-center border-r border-slate-200">Người / Pax</td>
-                            <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-500">—</td>
-                            <td className="py-2 px-4 text-right font-mono font-semibold text-slate-500 border-r border-slate-200">
-                              {input.projectType === 'hon_hop' ? `${Math.round(result.commercialNSA / 40 * 1.5).toLocaleString()} người / pax` : "Không áp dụng / N.A"}
-                            </td>
-                            <td className="py-2 px-4 text-center text-slate-400">—</td>
+                            {showColumnLimit && <td className="py-2 px-4 text-right border-r border-slate-200 text-slate-500">—</td>}
+                            {showColumnProposed && (
+                              <td className="py-2 px-4 text-right font-mono font-semibold text-slate-500 border-r border-slate-200">
+                                {input.projectType === 'hon_hop' ? `${Math.round(result.commercialNSA / 40 * 1.5).toLocaleString()} người / pax` : "Không áp dụng / N.A"}
+                              </td>
+                            )}
+                            {showColumnEvaluation && <td className="py-2 px-4 text-center text-slate-400">—</td>}
                           </tr>
 
                         </tbody>
@@ -2354,6 +2732,47 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                
+                {/* PDF/PRINT OPTION SELECTION */}
+                <div className="bg-slate-50 border border-slate-200/60 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[10px] font-extrabold text-slate-700 uppercase tracking-widest">
+                      TÙY CHỌN HIỂN THỊ KHI XUẤT PDF / IN BÁO CÁO (PRINT SECTIONS)
+                    </span>
+                    <span className="text-[9px] text-slate-500">
+                      Bật/tắt các mục dưới đây để cá nhân hóa nội dung file PDF trước khi tải về hoặc in trực tiếp.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 text-[10.5px] font-bold text-slate-700">
+                    <label className="flex items-center gap-1.5 cursor-pointer hover:text-slate-900 select-none">
+                      <input 
+                        type="checkbox"
+                        checked={exportSections.generalAndComparison}
+                        onChange={(e) => setExportSections({ ...exportSections, generalAndComparison: e.target.checked })}
+                        className="w-3.5 h-3.5 accent-slate-900 border-slate-300 rounded-none focus:ring-0"
+                      />
+                      <span>Mục I: Chỉ tiêu & So sánh A/B</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer hover:text-slate-900 select-none">
+                      <input 
+                        type="checkbox"
+                        checked={exportSections.visualCharts}
+                        onChange={(e) => setExportSections({ ...exportSections, visualCharts: e.target.checked })}
+                        className="w-3.5 h-3.5 accent-slate-900 border-slate-300 rounded-none focus:ring-0"
+                      />
+                      <span>Mục II: Biểu đồ trực quan</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer hover:text-slate-900 select-none">
+                      <input 
+                        type="checkbox"
+                        checked={exportSections.detailedReport}
+                        onChange={(e) => setExportSections({ ...exportSections, detailedReport: e.target.checked })}
+                        className="w-3.5 h-3.5 accent-slate-900 border-slate-300 rounded-none focus:ring-0"
+                      />
+                      <span>Mục III: Thuyết minh chi tiết</span>
+                    </label>
+                  </div>
+                </div>
 
                 <div className="text-[10px] text-slate-600 bg-amber-50/50 border border-amber-200/60 p-3 leading-relaxed rounded-lg shadow-xs">
                   💡 <strong>Mẹo Xuất PDF:</strong> Nên mở ứng dụng ở <strong>Tab mới</strong> (Sử dụng URL Chia sẻ ở menu góc phải trên). Trong hộp thoại In, vui lòng chọn <strong>"Lưu dưới dạng PDF" (Save as PDF)</strong>, khổ giấy <strong>A4</strong>, đặt tỷ lệ <strong>100% (Default)</strong> và chọn <strong>"Đồ họa nền" (Background graphics)</strong> để giữ toàn bộ màu sắc, bảng so sánh và bố cục đẹp nhất.
@@ -2685,146 +3104,154 @@ export default function App() {
         </p>
       </div>
 
-      {/* Project Specs Table / Metadata Grid */}
-      <div className="grid grid-cols-2 gap-y-3 gap-x-6 text-xs bg-slate-50 border border-slate-200 p-4 rounded-sm mb-8">
-        <div>
-          <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Tên dự án:</span>
-          <span className="ml-1.5 font-bold text-slate-900">{input.projectName || "Chưa đặt tên"}</span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Diện tích đất S:</span>
-          <span className="ml-1.5 font-bold text-slate-900 font-mono">{input.landArea.toLocaleString()} m²</span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Phân loại dự án:</span>
-          <span className="ml-1.5 font-semibold text-slate-800">
-            {input.projectType === 'chung_cu' ? 'Chung cư cao tầng QCVN 2.9' : 'Dự án Hỗn hợp / NOXH QCVN 2.10'}
-          </span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Địa phương áp dụng:</span>
-          <span className="ml-1.5 font-semibold text-slate-800">
-            {input.locality === 'tphcm' ? 'TP. Hồ Chí Minh (Quy định đặc thù)' : input.locality === 'dong_nai' ? 'Tỉnh Đồng Nai' : 'Thông dụng QCVN chuẩn'}
-          </span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Ngày xuất báo cáo:</span>
-          <span className="ml-1.5 font-mono text-slate-800">{new Date().toLocaleDateString('vi-VN')} {new Date().toLocaleTimeString('vi-VN')}</span>
-        </div>
-        <div>
-          <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Hệ thống thẩm định:</span>
-          <span className="ml-1.5 font-semibold text-emerald-800">AI.Planner / QCVN v2.4 (Chế độ Verified)</span>
-        </div>
-      </div>
+      {exportSections.generalAndComparison && (
+        <>
+          {/* Project Specs Table / Metadata Grid */}
+          <div className="grid grid-cols-2 gap-y-3 gap-x-6 text-xs bg-slate-50 border border-slate-200 p-4 rounded-sm mb-8">
+            <div>
+              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Tên dự án:</span>
+              <span className="ml-1.5 font-bold text-slate-900">{input.projectName || "Chưa đặt tên"}</span>
+            </div>
+            <div>
+              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Diện tích đất S:</span>
+              <span className="ml-1.5 font-bold text-slate-900 font-mono">{input.landArea.toLocaleString()} m²</span>
+            </div>
+            <div>
+              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]/">Phân loại dự án:</span>
+              <span className="ml-1.5 font-semibold text-slate-800">
+                {input.projectType === 'chung_cu' ? 'Chung cư cao tầng QCVN 2.9' : 'Dự án Hỗn hợp / NOXH QCVN 2.10'}
+              </span>
+            </div>
+            <div>
+              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Địa phương áp dụng:</span>
+              <span className="ml-1.5 font-semibold text-slate-800">
+                {input.locality === 'tphcm' ? 'TP. Hồ Chí Minh (Quy định đặc thù)' : input.locality === 'dong_nai' ? 'Tỉnh Đồng Nai' : 'Thông dụng QCVN chuẩn'}
+              </span>
+            </div>
+            <div>
+              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Ngày xuất báo cáo:</span>
+              <span className="ml-1.5 font-mono text-slate-800">{new Date().toLocaleDateString('vi-VN')} {new Date().toLocaleTimeString('vi-VN')}</span>
+            </div>
+            <div>
+              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">Hệ thống thẩm định:</span>
+              <span className="ml-1.5 font-semibold text-emerald-800">AI.Planner / QCVN v2.4 (Chế độ Verified)</span>
+            </div>
+          </div>
 
-      {/* Comparison Table Section */}
-      <div className="mb-8 origin-top">
-        <h2 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider mb-3 flex items-center justify-between">
-          <span>I. Bảng Đối Chiếu Chỉ Tiêu Giữa Các Phương Án Đề Xuất</span>
-          <span className="text-[10px] text-slate-500 lowercase normal-case italic font-normal">
-            (Đơn giá bán dự kiến làm mốc doanh thu: {unitPrice} triệu VND/m² NSA)
-          </span>
-        </h2>
-        
-        <table className="print-table w-full">
-          <thead>
-            <tr>
-              <th className="w-1/3">Chỉ tiêu quy hoạch cốt lõi</th>
-              <th className="w-[22%] bg-amber-50">📍 Phương Án Hiện Tại</th>
-              <th className="w-[22%]">Phương Án A (Cực đại)</th>
-              <th className="w-[22%]">Phương Án B (Cực tiểu)</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td className="font-semibold">Diện tích khu đất S (m²)</td>
-              <td className="text-center font-bold font-mono">{input.landArea.toLocaleString()} m²</td>
-              <td className="text-center font-mono">{inputA.landArea.toLocaleString()} m²</td>
-              <td className="text-center font-mono">{inputB.landArea.toLocaleString()} m²</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Diện tích căn hộ TB (m²) / Hiệu suất</td>
-              <td className="text-center font-bold font-mono">{input.avgApartmentArea}m² / {input.efficiencyRate}%</td>
-              <td className="text-center font-mono">{inputA.avgApartmentArea}m² / {inputA.efficiencyRate}%</td>
-              <td className="text-center font-mono">{inputB.avgApartmentArea}m² / {inputB.efficiencyRate}%</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Số tầng (Tháp / Khối đế)</td>
-              <td className="text-center font-bold font-mono">{input.towerFloors}T / {input.podiumFloors}T</td>
-              <td className="text-center font-mono">{inputA.towerFloors}T / {inputA.podiumFloors}T</td>
-              <td className="text-center font-mono">{inputB.towerFloors}T / {inputB.podiumFloors}T</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Mật độ xây dựng Tháp (%)</td>
-              <td className="text-center font-bold font-mono">{input.towerDensityProposed}% / {result.interpolatedMaxDensity}% (Trần)</td>
-              <td className="text-center font-mono">{inputA.towerDensityProposed}% / {resultA.interpolatedMaxDensity}% (Trần)</td>
-              <td className="text-center font-mono">{inputB.towerDensityProposed}% / {resultB.interpolatedMaxDensity}% (Trần)</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Tổng diện tích sàn xây dựng thô GFA (m²)</td>
-              <td className="text-center font-bold font-mono">{Math.round(result.totalGFA).toLocaleString()} m²</td>
-              <td className="text-center font-mono">{Math.round(resultA.totalGFA).toLocaleString()} m²</td>
-              <td className="text-center font-mono">{Math.round(resultB.totalGFA).toLocaleString()} m²</td>
-            </tr>
-            <tr className="bg-emerald-50 bg-opacity-30">
-              <td className="font-bold text-emerald-900">Diện tích bán thương phẩm NSA (m²)</td>
-              <td className="text-center font-extrabold font-mono text-emerald-800">{Math.round(result.residentialNSA).toLocaleString()} m²</td>
-              <td className="text-center font-bold font-mono text-emerald-800">{Math.round(resultA.residentialNSA).toLocaleString()} m²</td>
-              <td className="text-center font-bold font-mono text-emerald-800">{Math.round(resultB.residentialNSA).toLocaleString()} m²</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Tổng số lượng căn hộ thương phẩm</td>
-              <td className="text-center font-bold font-mono">{result.totalApartments} căn</td>
-              <td className="text-center font-mono">{resultA.totalApartments} căn</td>
-              <td className="text-center font-mono">{resultB.totalApartments} căn</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Quy mô dân số quy đổi đô thị (người)</td>
-              <td className="text-center font-bold font-mono text-amber-900">{result.totalPopulation.toLocaleString()} ng</td>
-              <td className="text-center font-mono">{resultA.totalPopulation.toLocaleString()} ng</td>
-              <td className="text-center font-mono">{resultB.totalPopulation.toLocaleString()} ng</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Quỹ đất hạ tầng giáo dục + CQ tối thiểu (m²)</td>
-              <td className="text-center font-bold font-mono">{Math.round(result.requiredEduLand + result.requiredGovLand).toLocaleString()} m²</td>
-              <td className="text-center font-mono">{Math.round(resultA.requiredEduLand + resultA.requiredGovLand).toLocaleString()} m²</td>
-              <td className="text-center font-mono">{Math.round(resultB.requiredEduLand + resultB.requiredGovLand).toLocaleString()} m²</td>
-            </tr>
-            <tr>
-              <td className="font-semibold">Tầng hầm (Khuyên dùng / Yêu cầu QCVN)</td>
-              <td className="text-center font-bold font-mono">{result.recommendedBasementFloors}T ({result.requiredBasementFloors}T)</td>
-              <td className="text-center font-mono">{resultA.recommendedBasementFloors}T ({resultA.requiredBasementFloors}T)</td>
-              <td className="text-center font-mono">{resultB.recommendedBasementFloors}T ({resultB.requiredBasementFloors}T)</td>
-            </tr>
-            <tr className="bg-amber-100">
-              <td className="font-bold text-amber-955">Ước lượng Doanh thu dự kiến (Tỷ VND)</td>
-              <td className="text-center font-extrabold font-mono text-[#745504]">{((result.residentialNSA * unitPrice) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} Tỷ</td>
-              <td className="text-center font-bold font-mono text-slate-800">{((resultA.residentialNSA * unitPrice) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} Tỷ</td>
-              <td className="text-center font-bold font-mono text-slate-800">{((resultB.residentialNSA * unitPrice) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} Tỷ</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+          {/* Comparison Table Section */}
+          <div className="mb-8 origin-top">
+            <h2 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider mb-3 flex items-center justify-between">
+              <span>I. Bảng Đối Chiếu Chỉ Tiêu Giữa Các Phương Án Đề Xuất</span>
+              <span className="text-[10px] text-slate-500 lowercase normal-case italic font-normal">
+                (Đơn giá bán dự kiến làm mốc doanh thu: {unitPrice} triệu VND/m² NSA)
+              </span>
+            </h2>
+            
+            <table className="print-table w-full">
+              <thead>
+                <tr>
+                  <th className="w-1/3">Chỉ tiêu quy hoạch cốt lõi</th>
+                  <th className="w-[22%] bg-amber-50">📍 Phương Án Hiện Tại</th>
+                  <th className="w-[22%]">Phương Án A (Cực đại)</th>
+                  <th className="w-[22%]">Phương Án B (Cực tiểu)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td className="font-semibold">Diện tích khu đất S (m²)</td>
+                  <td className="text-center font-bold font-mono">{input.landArea.toLocaleString()} m²</td>
+                  <td className="text-center font-mono">{inputA.landArea.toLocaleString()} m²</td>
+                  <td className="text-center font-mono">{inputB.landArea.toLocaleString()} m²</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Diện tích căn hộ TB (m²) / Hiệu suất</td>
+                  <td className="text-center font-bold font-mono">{input.avgApartmentArea}m² / {input.efficiencyRate}%</td>
+                  <td className="text-center font-mono">{inputA.avgApartmentArea}m² / {inputA.efficiencyRate}%</td>
+                  <td className="text-center font-mono">{inputB.avgApartmentArea}m² / {inputB.efficiencyRate}%</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Số tầng (Tháp / Khối đế)</td>
+                  <td className="text-center font-bold font-mono">{input.towerFloors}T / {input.podiumFloors}T</td>
+                  <td className="text-center font-mono">{inputA.towerFloors}T / {inputA.podiumFloors}T</td>
+                  <td className="text-center font-mono">{inputB.towerFloors}T / {inputB.podiumFloors}T</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Mật độ xây dựng Tháp (%)</td>
+                  <td className="text-center font-bold font-mono">{input.towerDensityProposed}% / {result.interpolatedMaxDensity}% (Trần)</td>
+                  <td className="text-center font-mono">{inputA.towerDensityProposed}% / {resultA.interpolatedMaxDensity}% (Trần)</td>
+                  <td className="text-center font-mono">{inputB.towerDensityProposed}% / {resultB.interpolatedMaxDensity}% (Trần)</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Tổng diện tích sàn xây dựng thô GFA (m²)</td>
+                  <td className="text-center font-bold font-mono">{Math.round(result.totalGFA).toLocaleString()} m²</td>
+                  <td className="text-center font-mono">{Math.round(resultA.totalGFA).toLocaleString()} m²</td>
+                  <td className="text-center font-mono">{Math.round(resultB.totalGFA).toLocaleString()} m²</td>
+                </tr>
+                <tr className="bg-emerald-50 bg-opacity-30">
+                  <td className="font-bold text-emerald-900">Diện tích bán thương phẩm NSA (m²)</td>
+                  <td className="text-center font-extrabold font-mono text-emerald-800">{Math.round(result.residentialNSA).toLocaleString()} m²</td>
+                  <td className="text-center font-bold font-mono text-emerald-800">{Math.round(resultA.residentialNSA).toLocaleString()} m²</td>
+                  <td className="text-center font-bold font-mono text-emerald-800">{Math.round(resultB.residentialNSA).toLocaleString()} m²</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Tổng số lượng căn hộ thương phẩm</td>
+                  <td className="text-center font-bold font-mono">{result.totalApartments} căn</td>
+                  <td className="text-center font-mono">{resultA.totalApartments} căn</td>
+                  <td className="text-center font-mono">{resultB.totalApartments} căn</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Quy mô dân số quy đổi đô thị (người)</td>
+                  <td className="text-center font-bold font-mono text-amber-900">{result.totalPopulation.toLocaleString()} ng</td>
+                  <td className="text-center font-mono">{resultA.totalPopulation.toLocaleString()} ng</td>
+                  <td className="text-center font-mono">{resultB.totalPopulation.toLocaleString()} ng</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Quỹ đất hạ tầng giáo dục + CQ tối thiểu (m²)</td>
+                  <td className="text-center font-bold font-mono">{Math.round(result.requiredEduLand + result.requiredGovLand).toLocaleString()} m²</td>
+                  <td className="text-center font-mono">{Math.round(resultA.requiredEduLand + resultA.requiredGovLand).toLocaleString()} m²</td>
+                  <td className="text-center font-mono">{Math.round(resultB.requiredEduLand + resultB.requiredGovLand).toLocaleString()} m²</td>
+                </tr>
+                <tr>
+                  <td className="font-semibold">Tầng hầm (Khuyên dùng / Yêu cầu QCVN)</td>
+                  <td className="text-center font-bold font-mono">{result.recommendedBasementFloors}T ({result.requiredBasementFloors}T)</td>
+                  <td className="text-center font-mono">{resultA.recommendedBasementFloors}T ({resultA.requiredBasementFloors}T)</td>
+                  <td className="text-center font-mono">{resultB.recommendedBasementFloors}T ({resultB.requiredBasementFloors}T)</td>
+                </tr>
+                <tr className="bg-amber-100">
+                  <td className="font-bold text-amber-955">Ước lượng Doanh thu dự kiến (Tỷ VND)</td>
+                  <td className="text-center font-extrabold font-mono text-[#745504]">{((result.residentialNSA * unitPrice) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} Tỷ</td>
+                  <td className="text-center font-bold font-mono text-slate-800">{((resultA.residentialNSA * unitPrice) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} Tỷ</td>
+                  <td className="text-center font-bold font-mono text-slate-800">{((resultB.residentialNSA * unitPrice) / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})} Tỷ</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
 
       {/* II. VISUAL CHARTS SECTION (Preserved dynamically in pdf/print) */}
-      <div className="page-break pt-8">
-        <h2 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider mb-4 border-b border-slate-900 pb-2">
-          II. Biểu Đồ Cân Đối Diện Tích Sàn (GFA) & Cơ Cấu Căn Hộ (Phương Án Hiện Tại)
-        </h2>
-        <div className="border border-slate-350 rounded-xl p-4 bg-white shadow-xs">
-          <AutoCharting input={input} result={result} unitPrice={unitPrice} />
+      {exportSections.visualCharts && (
+        <div className="page-break pt-8">
+          <h2 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider mb-4 border-b border-slate-900 pb-2">
+            II. Biểu Đồ Cân Đối Diện Tích Sàn (GFA) & Cơ Cấu Căn Hộ (Phương Án Hiện Tại)
+          </h2>
+          <div className="border border-slate-350 rounded-xl p-4 bg-white shadow-xs">
+            <AutoCharting input={input} result={result} unitPrice={unitPrice} />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Page break before Markdown report to present beautifully */}
-      <div className="page-break pt-8">
-        <h2 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider mb-4 border-b border-slate-900 pb-2">
-          III. Thuyết Minh Chi Tiết Nội Dung Báo Cáo Sơ Thảo
-        </h2>
-        <div className="print-markdown text-slate-800 leading-relaxed max-w-full">
-          {generateMarkdownReport(input, result)}
+      {exportSections.detailedReport && (
+        <div className="page-break pt-8">
+          <h2 className="text-sm font-extrabold text-slate-900 uppercase tracking-wider mb-4 border-b border-slate-900 pb-2">
+            III. Thuyết Minh Chi Tiết Nội Dung Báo Cáo Sơ Thảo
+          </h2>
+          <div className="print-markdown text-slate-800 leading-relaxed max-w-full">
+            {generateMarkdownReport(input, result)}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Signature block */}
       <div className="mt-16 pt-8 border-t border-dashed border-slate-300 flex justify-between items-start text-xs text-slate-500">

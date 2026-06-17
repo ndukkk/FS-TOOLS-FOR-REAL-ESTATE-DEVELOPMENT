@@ -55,6 +55,10 @@ export interface FSInput {
   // Custom typical floor ratio scaling setup for each individual floor
   useCustomFloorRatios?: boolean;
   customFloorRatios?: number[]; // footprint percentage (%) for each floor from floor 1 to totalFloors
+
+  // Tower Commercial / Residential Split & Dynamic Population Optimization
+  towerCommercialFloors?: number;
+  autoOptimizeGFAForPopulationCap?: boolean;
 }
 
 export interface FSResult {
@@ -68,6 +72,12 @@ export interface FSResult {
   
   residentialGFA: number; // m2
   commercialGFA: number; // m2
+
+  towerCommercialGFA?: number; // m2
+  towerResidentialGFA?: number; // m2
+  towerCommercialFloorsActual?: number; // number of commercial floors in tower
+  towerResidentialFloorsActual?: number; // number of residential floors in tower
+  autoOptimizeApplied?: boolean; // highlight optimization applied state
   
   residentialNSA: number; // m2
   commercialNSA: number; // m2

@@ -26,14 +26,21 @@ import { ConflictCheckPanel } from './ConflictCheckPanel';
 
 interface ABTestingWorkspaceProps {
   onBackToSingle: () => void;
+  globalLandArea: number;
+  onGlobalLandAreaChange: (val: number) => void;
 }
 
-export default function ABTestingWorkspace({ onBackToSingle }: ABTestingWorkspaceProps) {
+export default function ABTestingWorkspace({ 
+  onBackToSingle,
+  globalLandArea,
+  onGlobalLandAreaChange
+}: ABTestingWorkspaceProps) {
   const [unitPrice, setUnitPrice] = useState<number>(60); // Million VND per m² (default 60M)
 
   // Scenario A State: Maximizing NSA with smaller units (60m²)
   const [inputA, setInputA] = useState<FSInput>({
     ...TEMPLATES[0].input,
+    landArea: globalLandArea,
     projectName: "Phương án A (Tối ưu hóa bán)",
     avgApartmentArea: 60,
     efficiencyRate: 85,
@@ -44,6 +51,7 @@ export default function ABTestingWorkspace({ onBackToSingle }: ABTestingWorkspac
   // Scenario B State: Reduced infrastructure loads with larger units (110m²)
   const [inputB, setInputB] = useState<FSInput>({
     ...TEMPLATES[0].input,
+    landArea: globalLandArea,
     projectName: "Phương án B (Giảm tải hạ tầng)",
     avgApartmentArea: 110,
     efficiencyRate: 75,
@@ -53,6 +61,24 @@ export default function ABTestingWorkspace({ onBackToSingle }: ABTestingWorkspac
 
   const [resultA, setResultA] = useState<FSResult>(calculateFS(inputA));
   const [resultB, setResultB] = useState<FSResult>(calculateFS(inputB));
+
+  // Sync from parent globalLandArea to child inputA and inputB
+  useEffect(() => {
+    if (globalLandArea) {
+      setInputA(prev => {
+        if (prev.landArea !== globalLandArea) {
+          return { ...prev, landArea: globalLandArea };
+        }
+        return prev;
+      });
+      setInputB(prev => {
+        if (prev.landArea !== globalLandArea) {
+          return { ...prev, landArea: globalLandArea };
+        }
+        return prev;
+      });
+    }
+  }, [globalLandArea]);
 
   useEffect(() => {
     setResultA(calculateFS(inputA));
@@ -74,6 +100,9 @@ export default function ABTestingWorkspace({ onBackToSingle }: ABTestingWorkspac
   const syncSharedField = (field: 'landArea' | 'projectType' | 'locality' | 'basementDensity' | 'maxPopulationCap', value: any) => {
     setInputA(prev => ({ ...prev, [field]: value }));
     setInputB(prev => ({ ...prev, [field]: value }));
+    if (field === 'landArea') {
+      onGlobalLandAreaChange(value);
+    }
   };
 
   // Calculations for deltas
